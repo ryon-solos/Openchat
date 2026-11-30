@@ -317,3 +317,89 @@ test("export contains chats and memories without raw secrets", async () => {
   assert.ok(d.memory.length > 0);
   assert.ok(!JSON.stringify(d).includes("sk-secret-1234"));
 });
+
+test("projects: chats inside get the project's instructions, files and sibling chats; project-only memory stays separate", async () => {
+  oc.state.reply = () => "ok";
+  await call("POST", "/api/memory", { text: "The user's cat is called Miso." });
+  const p = (await call("POST", "/api/projects", { name: "Bakery site", emoji: "🍳", color: "green", instructions: "Prices are in rupees.", directory: "/tmp/bakery" })).data;
+  assert.match(p.id, /^proj_/);
+  const f = (await call("POST", `/api/projects/${p.id}/files`, { name: "menu.txt", text: "Croissant 120\nBaguette 90" })).data;
+  assert.equal(f.name, "menu.txt");
+  assert.equal((await call("POST", `/api/projects/${p.id}/files`, { name: "empty.txt", text: "  " })).status, 400);
+
+  const r = await chat({ content: "What's on the menu?", projectId: p.id });
+  const convId = r.done.conversation.id;
+  assert.equal(r.done.conversation.projectId, p.id);
+  let sys = oc.state.prompts.at(-1).body.system;
+  assert.match(sys, /## Project: Bakery site/);
+  assert.match(sys, /Prices are in rupees/);
+  assert.match(sys, /<file name="menu.txt">\nCroissant 120/);
+  assert.match(sys, /Miso/, "default memory mode still sees saved memories");
+
+  // Listing: project chats stay out of the main list but show up in the project.
+  const main = (await call("GET", "/api/conversations?project=none")).data.items;
+  assert.ok(!main.some((c) => c.id === convId));
+  const home = (await call("GET", `/api/projects/${p.id}`)).data;
+  assert.deepEqual(home.chats.map((c) => c.id), [convId]);
+  assert.equal((await call("GET", "/api/projects")).data.items.find((x) => x.id === p.id).chatCount, 1);
+
+  // Coding jobs from a project chat run in the project's folder.
+  oc.state.reply = () => 'On it.\n```openchat-action\n{"type":"delegate_to_opencode","title":"Add prices","prompt":"Add the menu prices to the site."}\n```';
+  const d = await chat({ conversationId: convId, content: "add the prices to the website" });
+  const task = d.events.find((e) => e.type === "task").task;
+  assert.equal(task.directory, "/tmp/bakery");
+  if (task.status === "awaiting_confirmation") await call("POST", `/api/tasks/${task.id}/cancel`);
+
+  // Project-only memory: no saved memories, no chats from outside the project.
+  oc.state.reply = () => "ok";
+  await call("PATCH", `/api/projects/${p.id}`, { memoryMode: "project" });
+  await chat({ conversationId: convId, content: "and now?" });
+  sys = oc.state.prompts.at(-1).body.system;
+  assert.doesNotMatch(sys, /Miso/);
+  assert.match(sys, /project-only memory/);
+
+  // Move a normal chat in and out.
+  const other = (await chat({ content: "unrelated chat" })).done.conversation.id;
+  assert.equal((await call("PATCH", `/api/conversations/${other}`, { projectId: p.id })).data.projectId, p.id);
+  assert.equal((await call("PATCH", `/api/conversations/${other}`, { projectId: null })).data.projectId, null);
+  assert.equal((await call("PATCH", `/api/conversations/${other}`, { projectId: "proj_nope" })).status, 404);
+
+  // Deleting the project keeps its chats unless asked otherwise.
+  const del = (await call("DELETE", `/api/projects/${p.id}`)).data;
+  assert.equal(del.chats, 1);
+  const kept = (await call("GET", `/api/conversations/${convId}`)).data;
+  assert.equal(kept.projectId, null);
+  assert.equal((await call("GET", `/api/projects/${p.id}`)).status, 404);
+});
+
+test("memory import: parses pasted lists and JSON, previews, and skips duplicates", async () => {
+  const text = "Memories:\n- Prefers dark mode\n- The user's cat is called Miso.\n1. Lives in Pune\n## Work\nWorks as a baker.";
+  const preview = (await call("POST", "/api/memory/import", { text, dryRun: true })).data.items;
+  assert.deepEqual(preview, ["Prefers dark mode", "The user's cat is called Miso.", "Lives in Pune", "Works as a baker."]);
+  const before = (await call("GET", "/api/memory")).data.items.length;
+  const r = (await call("POST", "/api/memory/import", { items: preview })).data;
+  assert.equal(r.added, 3);
+  assert.equal(r.skipped, 1, "Miso was already saved");
+  assert.equal((await call("GET", "/api/memory")).data.items.length, before + 3);
+  const json = (await call("POST", "/api/memory/import", { text: JSON.stringify({ memories: [{ text: "Likes jazz" }, "Drinks tea"] }), dryRun: true })).data.items;
+  assert.deepEqual(json, ["Likes jazz", "Drinks tea"]);
+  assert.equal((await call("POST", "/api/memory/import", { text: "   " })).status, 400);
+});
+
+test("OpenCode not running: the model list says why, and auto-start is attempted", async () => {
+  const net = await import("node:net");
+  const free = await new Promise((r) => {
+    const srv = net.createServer().listen(0, "127.0.0.1", () => {
+      const port = srv.address().port;
+      srv.close(() => r(port));
+    });
+  });
+  await app.saveSettings(applySettingsPatch(app.getSettings(), { agents: { opencode: { baseUrl: `http://127.0.0.1:${free}`, binary: "/nonexistent/opencode-bin", autoStart: true } } }));
+  app.registry.opencode.lastStartAttempt = 0;
+  const m = (await call("GET", "/api/models?refresh=1")).data;
+  const err = m.errors.find((e) => e.source === "opencode");
+  assert.equal(err.unreachable, true);
+  assert.match(err.error, new RegExp(`Nothing is answering at http://127\\.0\\.0\\.1:${free}`));
+  assert.match(err.error, /Tried to start it/);
+  await app.saveSettings(applySettingsPatch(app.getSettings(), { agents: { opencode: { baseUrl: oc.url } } }));
+});

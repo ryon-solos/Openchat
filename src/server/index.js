@@ -14,9 +14,10 @@ import { AgentRegistry, AGENT_CATALOG } from "./agents/registry.js";
 import { ModelCatalog, listConnectionModels } from "./providers/index.js";
 import { CHAT_AGENT_CONFIG, CHAT_AGENT_NAME, resetAgentCache } from "./providers/opencode.js";
 import { TaskService } from "./tasks.js";
-import { MemoryService } from "./memory.js";
+import { MemoryService, parseMemoryImport } from "./memory.js";
 import { QuestionService } from "./questions.js";
 import { ChatService, summarize, condenseSession } from "./chat.js";
+import { ProjectService, PROJECT_COLORS } from "./projects.js";
 import { LiveService, listLiveModels, pickLiveModel, LIVE_VOICES, FALLBACK_LIVE_MODEL } from "./live.js";
 import { acceptWebSocket, rejectUpgrade } from "./ws.js";
 import { updateStatus, applyUpdate, restartProcess } from "./updater.js";
@@ -62,7 +63,8 @@ export async function createApp({ port = appPort(), home = dataDir() } = {}) {
   const memory = new MemoryService({ store, bus });
   const questions = new QuestionService({ bus });
   const tasks = await new TaskService({ store, bus, registry, getSettings }).init();
-  const chat = new ChatService({ store, bus, registry, catalog, tasks, memory, getSettings });
+  const projects = new ProjectService({ store, bus });
+  const chat = new ChatService({ store, bus, registry, catalog, tasks, memory, projects, getSettings });
   const live = new LiveService({ bus, chat, tasks, memory, getSettings });
   let lastUpdate = null;
 
@@ -138,30 +140,26 @@ export async function createApp({ port = appPort(), home = dataDir() } = {}) {
     }],
 
     // conversations
+    // ?project=<id> lists one project's chats, ?project=none only chats outside projects.
     ["GET", "/api/conversations", async ({ url, req }) => {
       mcpGuard(req, "allowReadConversations");
       const q = (url.searchParams.get("q") || "").toLowerCase();
       const archived = url.searchParams.get("archived") === "1";
+      const project = url.searchParams.get("project") || "";
       const limit = Math.min(Number(url.searchParams.get("limit")) || 500, 2000);
       let items = (await store.listConversations()).filter((c) => !!c.archived === archived);
       items = [...[...chat.temp.values()].map(summarize), ...items];
+      if (project === "none") items = items.filter((c) => !c.projectId);
+      else if (project) items = items.filter((c) => c.projectId === project);
       if (q) {
-        const hits = [];
-        for (const c of items) {
-          if (c.title.toLowerCase().includes(q)) {
-            hits.push(c);
-            continue;
-          }
-          const full = await chat.getConv(c.id);
-          const m = full?.messages.find((x) => (x.content || "").toLowerCase().includes(q));
-          if (m) hits.push({ ...c, snippet: snippetAround(m.content, q) });
-        }
-        items = hits;
+        const allowed = new Set(items.map((c) => c.id));
+        items = (await chat.searchChats(q, { includeArchived: archived, limit: 2000 })).filter((c) => allowed.has(c.id));
       }
       return { items: items.slice(0, limit) };
     }],
     ["POST", "/api/conversations", async ({ body }) => {
-      const conv = chat.newConversation({ title: body.title || "New chat", temporary: body.temporary, personalize: body.personalize });
+      const projectId = body.projectId && (await projects.get(body.projectId)) ? body.projectId : null;
+      const conv = chat.newConversation({ title: body.title || "New chat", temporary: !projectId && body.temporary, personalize: body.personalize, projectId });
       if (body.temporary) chat.temp.set(conv.id, conv);
       else await chat.saveConv(conv);
       return conv;
@@ -182,6 +180,12 @@ export async function createApp({ port = appPort(), home = dataDir() } = {}) {
       if (typeof body.pinned === "boolean") conv.pinned = body.pinned;
       if (typeof body.archived === "boolean") conv.archived = body.archived;
       if (typeof body.model === "string" || body.model === null) conv.model = body.model;
+      if (body.projectId === null || body.projectId === "") conv.projectId = null;
+      else if (typeof body.projectId === "string") {
+        if (!(await projects.get(body.projectId))) throw new HttpError(404, "project not found");
+        if (conv.temporary) throw new HttpError(400, "Temporary chats can't be moved into a project.");
+        conv.projectId = body.projectId;
+      }
       await chat.saveConv(conv);
       return summarize(conv);
     }],
@@ -212,6 +216,53 @@ export async function createApp({ port = appPort(), home = dataDir() } = {}) {
       }
       return { ok: true };
     }],
+    // projects
+    ["GET", "/api/projects", async ({ req }) => {
+      mcpGuard(req, "allowReadConversations");
+      const convs = await store.listConversations();
+      return {
+        colors: PROJECT_COLORS,
+        items: (await projects.list()).map((p) => ({ ...p, chatCount: convs.filter((c) => c.projectId === p.id && !c.archived).length })),
+      };
+    }],
+    ["POST", "/api/projects", async ({ body }) => projects.create(body || {})],
+    ["GET", "/api/projects/:id", async ({ params, req }) => {
+      mcpGuard(req, "allowReadConversations");
+      const p = await projects.require(params.id);
+      const chats = (await store.listConversations()).filter((c) => c.projectId === p.id && !c.archived);
+      return { ...p, chats };
+    }],
+    ["PATCH", "/api/projects/:id", async ({ params, body }) => projects.update(params.id, body || {})],
+    ["DELETE", "/api/projects/:id", async ({ params, url }) => {
+      await projects.require(params.id);
+      const deleteChats = url.searchParams.get("deleteChats") === "1";
+      let n = 0;
+      for (const c of await store.listConversations()) {
+        if (c.projectId !== params.id) continue;
+        if (deleteChats) await store.deleteConversation(c.id);
+        else {
+          const conv = await chat.getConv(c.id);
+          if (conv) {
+            conv.projectId = null;
+            await chat.saveConv(conv);
+          }
+        }
+        n++;
+      }
+      await projects.remove(params.id);
+      if (deleteChats) bus.publish("conversation.deleted", { all: true });
+      return { ok: true, chats: n, deletedChats: deleteChats };
+    }],
+    ["POST", "/api/projects/:id/files", async ({ params, body }) => projects.addFile(params.id, body || {})],
+    ["GET", "/api/projects/:id/files/:fileId", async ({ params, req }) => {
+      mcpGuard(req, "allowReadConversations");
+      const p = await projects.require(params.id);
+      const meta = (p.files || []).find((f) => f.id === params.fileId);
+      if (!meta) throw new HttpError(404, "file not found");
+      return { ...meta, text: await projects.readFile(params.id, params.fileId) };
+    }],
+    ["DELETE", "/api/projects/:id/files/:fileId", async ({ params }) => projects.removeFile(params.id, params.fileId)],
+
     ["POST", "/api/inbox", async ({ body, req }) => {
       mcpGuard(req, "allowWriteMessages");
       if (!body.text) throw new HttpError(400, "text is required");
@@ -243,6 +294,14 @@ export async function createApp({ port = appPort(), home = dataDir() } = {}) {
     ["POST", "/api/memory", async ({ body, req }) => {
       mcpGuard(req, "allowWriteMemory");
       return memory.add(body.text, isMcp(req) ? "opencode" : "user");
+    }],
+    // Import: { text } (pasted text or file contents) or { items: [...] }. dryRun returns the parsed list only.
+    ["POST", "/api/memory/import", async ({ body, req }) => {
+      mcpGuard(req, "allowWriteMemory");
+      const items = Array.isArray(body?.items) ? body.items.map((t) => String(t || "").trim()).filter(Boolean).slice(0, 500) : parseMemoryImport(body?.text);
+      if (body?.dryRun) return { items };
+      if (!items.length) throw new HttpError(400, "Nothing to import: no memories found in that text.");
+      return { ...(await memory.importMany(items, isMcp(req) ? "opencode" : "import")), total: items.length };
     }],
     ["PATCH", "/api/memory/:id", async ({ params, body }) => memory.update(params.id, body.text)],
     ["DELETE", "/api/memory/:id", async ({ params }) => ({ ok: await memory.remove(params.id) })],
@@ -280,7 +339,7 @@ export async function createApp({ port = appPort(), home = dataDir() } = {}) {
       })],
     ["POST", "/api/tasks/direct", async ({ body }) => {
       if (!body.prompt?.trim()) throw new HttpError(400, "prompt is required");
-      return chat.directTask({ conversationId: body.conversationId, prompt: body.prompt.trim(), temporary: !!body.temporary });
+      return chat.directTask({ conversationId: body.conversationId, prompt: body.prompt.trim(), temporary: !!body.temporary, projectId: body.projectId });
     }],
     ["GET", "/api/tasks/:id", async ({ params }) => tasks.get(params.id)],
     ["PATCH", "/api/tasks/:id", async ({ params, body }) => tasks.update(params.id, body)],
@@ -373,6 +432,7 @@ export async function createApp({ port = appPort(), home = dataDir() } = {}) {
         exportedAt: new Date().toISOString(),
         settings: publicSettings(settings),
         memory: await memory.list(),
+        projects: await Promise.all((await projects.list()).map(async (p) => ({ ...p, files: await Promise.all((p.files || []).map(async (f) => ({ ...f, text: await projects.readFile(p.id, f.id) }))) }))),
         tasks: tasks.list({ limit: 1000 }),
         conversations: convs.filter(Boolean),
       };
@@ -380,6 +440,20 @@ export async function createApp({ port = appPort(), home = dataDir() } = {}) {
     ["POST", "/api/import", async ({ body }) => {
       let nConv = 0;
       let nMem = 0;
+      let nProj = 0;
+      const known = new Set((await projects.list()).map((p) => p.id));
+      for (const p of Array.isArray(body.projects) ? body.projects : []) {
+        if (!p?.id || known.has(p.id) || !/^proj_[a-z0-9]+$/i.test(p.id)) continue;
+        const created = await projects.create({ ...p });
+        // keep the original id so imported chats still point at it
+        await store.updateDoc("projects.json", { items: [] }, (doc) => {
+          const it = doc.items.find((x) => x.id === created.id);
+          if (it) it.id = p.id;
+          return doc;
+        });
+        for (const f of Array.isArray(p.files) ? p.files : []) if (f?.text) await projects.addFile(p.id, f).catch(() => {});
+        nProj++;
+      }
       for (const c of Array.isArray(body.conversations) ? body.conversations : []) {
         if (!c?.id || !Array.isArray(c.messages) || !/^[a-z]+_[a-z0-9]+$/i.test(c.id)) continue;
         await store.saveConversation({ ...c, temporary: false });
@@ -389,7 +463,7 @@ export async function createApp({ port = appPort(), home = dataDir() } = {}) {
         if (m?.text) (await memory.add(m.text, m.source || "import"), nMem++);
       }
       bus.publish("conversation.deleted", { all: true });
-      return { conversations: nConv, memories: nMem };
+      return { conversations: nConv, memories: nMem, projects: nProj };
     }],
   ]);
 
@@ -505,11 +579,7 @@ export async function createApp({ port = appPort(), home = dataDir() } = {}) {
     server.closeAllConnections?.();
   }
 
-  return { server, listen, close, token, port, store, chat, tasks, memory, registry, questions, live, getSettings, saveSettings, bus };
+  return { server, listen, close, token, port, store, chat, tasks, memory, projects, registry, questions, live, getSettings, saveSettings, bus };
 }
 
-function snippetAround(text, q) {
-  const i = text.toLowerCase().indexOf(q);
-  const start = Math.max(0, i - 40);
-  return (start ? "…" : "") + text.slice(start, i + q.length + 60).replace(/\s+/g, " ") + "…";
-}
+

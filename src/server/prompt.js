@@ -69,7 +69,36 @@ function personalSections({ settings: s, memories, recentChats, personalize }) {
   return lines;
 }
 
-export function buildSystemPrompt({ settings, memories = [], recentChats = [], opencode, tasks = [], temporary = false, personalize = true, now = new Date() }) {
+// The project a chat belongs to: instructions, reference files, sibling chats.
+function projectSections(project) {
+  if (!project) return [];
+  const lines = ["", `## Project: ${project.name}`];
+  lines.push("This chat is part of a project. Everything below applies to it.");
+  if (project.description) lines.push(`What the project is about: ${project.description}`);
+  if (project.directory) lines.push(`Project folder on the user's computer (coding tasks run here): ${project.directory}`);
+  if (project.instructions?.trim()) lines.push("", "### Project instructions (follow these; they take priority over general style preferences)", project.instructions.trim());
+  if (project.chats?.length) {
+    lines.push("", "### Other chats in this project (for continuity)");
+    for (const c of project.chats) {
+      const when = new Date(c.updatedAt).toISOString().slice(0, 10);
+      lines.push(`- ${c.title} (${when})${c.summary ? `: ${truncate(c.summary.replace(/\s+/g, " "), 400)}` : ""}`);
+    }
+  }
+  if (project.files?.length) {
+    lines.push("", "### Project files (reference material the user added; quote from them when relevant)");
+    for (const f of project.files) {
+      if (f.omitted) {
+        lines.push(`<file name="${f.name}">(not included: too much text in this project; ask the user to paste the part you need)</file>`);
+        continue;
+      }
+      lines.push(`<file name="${f.name}">`, f.text + (f.cut ? "\n…(cut short)" : ""), "</file>");
+    }
+  }
+  if (project.memoryMode === "project") lines.push("", "This project uses project-only memory: it does not see the user's other chats or saved memories, and nothing from it is shared outside it.");
+  return lines;
+}
+
+export function buildSystemPrompt({ settings, memories = [], recentChats = [], project = null, opencode, tasks = [], temporary = false, personalize = true, now = new Date() }) {
   const s = settings;
   const simple = s.general.simpleMode;
   const lines = [];
@@ -80,6 +109,7 @@ export function buildSystemPrompt({ settings, memories = [], recentChats = [], o
   );
   if (simple) lines.push("", ...SIMPLE_TALK);
   lines.push(...personalSections({ settings: s, memories, recentChats, personalize }));
+  lines.push(...projectSections(project));
 
   if (s.model.systemPromptExtra?.trim()) lines.push("", "## Additional operator instructions", s.model.systemPromptExtra.trim());
 
@@ -141,7 +171,7 @@ export function buildSystemPrompt({ settings, memories = [], recentChats = [], o
   return lines.join("\n");
 }
 
-export function buildLivePrompt({ settings, memories = [], recentChats = [], opencode, tasks = [], now = new Date() }) {
+export function buildLivePrompt({ settings, memories = [], recentChats = [], projects = [], opencode, tasks = [], now = new Date() }) {
   const lines = [
     "You are OpenChat, a warm, helpful voice assistant. You are talking with the user out loud, in real time.",
     "Keep replies short and conversational, like a person on a call: one to three sentences, no lists, no markdown, no code read aloud.",
@@ -158,9 +188,16 @@ export function buildLivePrompt({ settings, memories = [], recentChats = [], ope
     "- remember: save lasting facts or preferences the user shares or asks you to remember.",
     "- look_up: read information from the coding helper about their project or past work.",
     "- show_in_chat: put a card in the chat window, only when asked.",
+    "- my_projects, search_chats, read_chat: look through the user's OpenChat projects and past chats when they ask about them (\"my projects\", \"what did we talk about…\").",
+    "- ask_chat_assistant: hand a hard or long question (writing, planning, research, detailed explanations) to the user's main chat assistant, then tell them the answer in a few spoken sentences.",
+    "When the user asks about something you can look up with these functions, use them instead of saying you don't know. Behave like the user's normal chat: same memories, same knowledge of their chats and projects.",
     "Messages that start with [OpenChat system note] come from the app, not the user: act on them, and tell the user what happened in plain words.",
   ];
   lines.push(...personalSections({ settings, memories, recentChats, personalize: true }));
+  if (projects.length) {
+    lines.push("", "## The user's projects in OpenChat");
+    for (const p of projects.slice(0, 30)) lines.push(`- ${p.name}${p.description ? `: ${truncate(p.description, 160)}` : ""} (${p.chats} chats)`);
+  }
   lines.push("", "## Coding helper");
   lines.push(opencode?.connected ? "The coding helper is connected and ready." : "The coding helper is not running right now. If the user wants it, tell them to open Settings, Coding helper, and press Start.");
   if (tasks.length) {

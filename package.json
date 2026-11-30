@@ -1,6 +1,6 @@
 {
   "name": "openchat",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "A chat app wired straight into OpenCode: chat with OpenCode's models, delegate coding work, and let OpenCode read and write your chats over MCP.",
   "type": "module",
   "license": "MIT",

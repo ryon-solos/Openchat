@@ -1,5 +1,5 @@
 import { get, post, patch, del, streamChat, subscribe } from "./api.js";
-import { h, fill, icon, toast, popover, closePopover, menuItems, confirmDialog, promptDialog, copyText, timeAgo, debounce } from "./ui.js";
+import { h, fill, icon, toast, popover, closePopover, menuItems, confirmDialog, promptDialog, copyText, timeAgo, debounce, dialog } from "./ui.js";
 import { renderMarkdown, visibleText } from "./markdown.js";
 import { applyAppearance } from "./theme.js";
 import { openSettings } from "./settings.js";
@@ -32,6 +32,10 @@ const S = {
   attachments: [],
   search: "",
   searchResults: null,
+  projects: [],
+  projectColors: [],
+  home: null, // project shown on the project home page: { ...project, chats }
+  projectsOpen: localStorage.getItem("oc.projects") !== "0",
 };
 window.__openchat = S; // handy for debugging in devtools
 
@@ -48,7 +52,7 @@ async function init() {
   renderTopbar();
   renderThread();
   applyLayout();
-  await Promise.all([loadConversations(), loadTasks(), loadQuestions(), refreshOcStatus()]);
+  await Promise.all([loadConversations(), loadProjects(), loadTasks(), loadQuestions(), refreshOcStatus()]);
   loadModels();
   subscribe(onServerEvent);
   window.addEventListener("hashchange", route);
@@ -61,6 +65,22 @@ async function loadConversations() {
   S.conversations = r.items.filter((c) => !c.temporary);
   renderConvList();
 }
+async function loadProjects() {
+  try {
+    const r = await get("/api/projects");
+    S.projects = r.items;
+    S.projectColors = r.colors;
+  } catch {
+    S.projects = [];
+  }
+  renderConvList();
+  if (S.home) {
+    const fresh = S.projects.find((p) => p.id === S.home.id);
+    if (!fresh) return newChat();
+  }
+  renderTopbar();
+}
+const projectOf = (id) => (id ? S.projects.find((p) => p.id === id) : null);
 async function loadTasks() {
   const r = await get("/api/tasks");
   S.tasks = new Map(r.items.map((t) => [t.id, t]));
@@ -95,8 +115,10 @@ async function refreshOcStatus() {
 
 function route() {
   const m = /^#\/c\/([a-z]+_[a-z0-9]+)$/i.exec(location.hash);
+  const p = /^#\/p\/(proj_[a-z0-9]+)$/i.exec(location.hash);
   if (m && m[1] !== S.currentId) openConversation(m[1]);
-  else if (!m && S.currentId && !S.current?.temporary) newChat(false);
+  else if (p && S.home?.id !== p[1]) openProject(p[1]);
+  else if (!m && !p && (S.home || (S.currentId && !S.current?.temporary))) newChat(false);
 }
 
 // ---------------------------------------------------------------- layout
@@ -177,14 +199,60 @@ function groupOf(ts) {
   return d.toLocaleString(undefined, { month: "long", year: "numeric" });
 }
 
+function renderProjects() {
+  if (S.searchResults) return [];
+  const head = h(
+    "div",
+    { class: "conv-group with-action" },
+    h(
+      "button",
+      {
+        class: "group-toggle",
+        "aria-expanded": String(S.projectsOpen),
+        onclick: () => {
+          S.projectsOpen = !S.projectsOpen;
+          localStorage.setItem("oc.projects", S.projectsOpen ? "1" : "0");
+          renderConvList();
+        },
+      },
+      h("span", { class: `caret ${S.projectsOpen ? "open" : ""}` }, icon("chevron")),
+      "Projects",
+    ),
+    h("button", { class: "icon-btn xs", title: "New project", "aria-label": "New project", onclick: () => projectDialog() }, icon("plus")),
+  );
+  if (!S.projectsOpen) return [head];
+  const items = S.projects.map((p) =>
+    h(
+      "div",
+      {
+        class: `conv-item project-item ${S.home?.id === p.id || (S.current?.projectId === p.id && !S.home) ? "active" : ""}`,
+        role: "link",
+        tabindex: "0",
+        onclick: () => (location.hash = `#/p/${p.id}`),
+        onkeydown: (e) => e.key === "Enter" && (location.hash = `#/p/${p.id}`),
+      },
+      projectBadge(p),
+      h("span", { class: "title" }, p.name),
+      p.chatCount ? h("span", { class: "count" }, String(p.chatCount)) : null,
+    ),
+  );
+  if (!items.length) items.push(h("button", { class: "conv-item ghost-item", onclick: () => projectDialog() }, icon("folderPlus"), h("span", { class: "title" }, "New project")));
+  return [head, ...items];
+}
+
+function projectBadge(p, big = false) {
+  return h("span", { class: `proj-badge c-${p.color || "accent"} ${big ? "big" : ""}`, "aria-hidden": "true" }, p.emoji || icon("folder"));
+}
+
 function renderConvList() {
   if (!convListEl) return;
-  const list = S.searchResults ?? S.conversations.filter((c) => !c.archived);
+  const list = S.searchResults ?? S.conversations.filter((c) => !c.archived && !c.projectId);
+  const nodes = [...renderProjects()];
   if (!list.length) {
-    fill(convListEl, h("div", { class: "empty-note" }, S.search ? "No chats match." : "No chats yet."));
+    nodes.push(h("div", { class: "conv-group" }, S.search ? "Results" : "Chats"), h("div", { class: "empty-note" }, S.search ? "No chats match." : "No chats yet."));
+    fill(convListEl, ...nodes);
     return;
   }
-  const nodes = [];
   const pinned = S.searchResults ? [] : list.filter((c) => c.pinned);
   if (pinned.length) {
     nodes.push(h("div", { class: "conv-group" }, "Pinned"));
@@ -215,7 +283,14 @@ function convItem(c) {
       onclick: () => (location.hash = `#/c/${c.id}`),
       onkeydown: (e) => e.key === "Enter" && (location.hash = `#/c/${c.id}`),
     },
-    h("span", { class: "title" }, c.title, c.snippet ? h("span", { class: "snippet" }, c.snippet) : null),
+    h(
+      "span",
+      { class: "title" },
+      c.title,
+      c.snippet || (S.searchResults && projectOf(c.projectId))
+        ? h("span", { class: "snippet" }, [projectOf(c.projectId) && S.searchResults ? `${projectOf(c.projectId).name} · ` : "", c.snippet || ""].join(""))
+        : null,
+    ),
     c.source === "opencode" ? h("span", { class: "badge-src", title: "Started by OpenCode" }, "oc") : null,
     menuBtn,
   );
@@ -227,6 +302,7 @@ function convMenu(anchor, c) {
     menuItems([
       { icon: "edit", text: "Rename", onClick: () => renameConv(c) },
       { icon: "pin", text: c.pinned ? "Unpin" : "Pin", onClick: () => patchConv(c.id, { pinned: !c.pinned }) },
+      { icon: "move", text: c.projectId ? "Move to another project" : "Add to project", onClick: () => moveToProject(c, anchor) },
       { icon: "archive", text: c.archived ? "Unarchive" : "Archive", onClick: () => patchConv(c.id, { archived: !c.archived }) },
       { icon: "download", text: "Export as Markdown", onClick: () => exportConv(c.id) },
       "-",
@@ -234,6 +310,26 @@ function convMenu(anchor, c) {
     ]),
     { align: "end" },
   );
+}
+
+function moveToProject(c, anchor) {
+  const items = [{ label: "Move to" }];
+  for (const p of S.projects) if (p.id !== c.projectId) items.push({ text: p.name, icon: "folder", onClick: () => doMove(c, p.id) });
+  items.push({ icon: "folderPlus", text: "New project…", onClick: () => projectDialog({ moveChat: c }) });
+  if (c.projectId) items.push("-", { icon: "back", text: `Remove from ${projectOf(c.projectId)?.name || "project"}`, onClick: () => doMove(c, null) });
+  setTimeout(() => popover(anchor?.isConnected ? anchor : document.querySelector(`.conv-item[data-id="${c.id}"]`) || $("topbar"), menuItems(items), { align: "end" }), 0);
+}
+async function doMove(c, projectId) {
+  try {
+    await patchConv(c.id, { projectId });
+    if (S.current?.id === c.id) S.current.projectId = projectId;
+    await loadProjects();
+    if (S.home) openProject(S.home.id);
+    toast(projectId ? `Moved to ${projectOf(projectId)?.name}` : "Removed from project", "ok");
+    renderTopbar();
+  } catch (e) {
+    toast(e.message, "err");
+  }
 }
 
 async function renameConv(c) {
@@ -267,7 +363,10 @@ function upsertConv(s) {
   if (i >= 0) S.conversations[i] = { ...S.conversations[i], ...s };
   else S.conversations.unshift(s);
   S.conversations.sort((a, b) => b.updatedAt - a.updatedAt);
-  if (S.current?.id === s.id) S.current.title = s.title;
+  if (S.current?.id === s.id) {
+    S.current.title = s.title;
+    S.current.projectId = s.projectId;
+  }
   renderConvList();
   renderTopbar();
 }
@@ -312,15 +411,27 @@ function renderTopbar() {
     S.sidebarCollapsed ? h("button", { class: "icon-btn", "aria-label": "Show sidebar", title: "Show sidebar", onclick: toggleSidebar }, icon("sidebar")) : null,
     simple() ? h("span", { class: "brand-mark topbar-brand" }, "open", h("b", {}, "chat")) : modelBtn,
     isTemp ? h("span", { class: "temp-pill" }, simple() ? "not saved" : "temporary") : null,
+    crumbs(),
     h("span", { class: "spacer" }),
-    S.current && !S.current.temporary ? h("span", { class: "title" }, S.current.title) : null,
-    !S.current || !S.current.messages.length
+    (!S.current || !S.current.messages.length) && !S.home
       ? h("button", { class: `icon-btn ${S.temporary ? "active" : ""}`, title: "Temporary chat: not saved, no memory", "aria-pressed": String(S.temporary), onclick: toggleTemporary }, icon("ghost"))
       : null,
     h("button", { class: "icon-btn only-mobile", "aria-label": "New chat", onclick: () => newChat() }, icon("plus")),
     h("button", { class: "talk-btn", title: "Talk with OpenChat (live voice)", "aria-label": "Start live voice chat", onclick: openVoice }, icon("waves"), h("span", {}, "Talk")),
     h("button", { class: `icon-btn ${S.panelOpen ? "active" : ""}`, title: simple() ? "What your coding helper is doing" : "OpenCode panel", "aria-label": simple() ? "Coding helper activity" : "OpenCode panel", onclick: () => togglePanel() }, icon("terminal"), active ? h("span", { class: "badge", "aria-label": `${active} active tasks` }, String(active)) : null),
   );
+}
+
+// "Project › Chat" in the top bar, so you always know where you are.
+function crumbs() {
+  const proj = S.home || projectOf(S.current?.projectId);
+  const parts = [];
+  if (proj) parts.push(h("a", { class: "crumb-proj", href: `#/p/${proj.id}` }, projectBadge(proj), h("span", {}, proj.name)));
+  if (S.current && !S.current.temporary && S.current.messages?.length) {
+    if (parts.length) parts.push(h("span", { class: "crumb-sep" }, "/"));
+    parts.push(h("span", { class: "crumb-title" }, S.current.title));
+  }
+  return parts.length ? h("div", { class: "crumbs" }, parts) : null;
 }
 
 function openVoice() {
@@ -339,8 +450,12 @@ function openVoice() {
 
 function friendlyError(msg) {
   if (!simple()) return msg;
-  if (/No chat model available/i.test(msg)) return "I can't answer yet because no AI is connected. Open Settings → Coding helper and press Start, or add an AI key.";
-  if (/Cannot reach OpenCode|not reachable/i.test(msg)) return "Your coding helper isn't running right now. Open Settings → Coding helper and press Start.";
+  const why = /Tried to start it: (.*?)(?: Start OpenCode from|$)/.exec(msg)?.[1];
+  if (/No chat model available/i.test(msg))
+    return why
+      ? `I can't answer yet: your coding helper isn't running, and I couldn't start it. ${why}`
+      : "I can't answer yet because no AI is connected. Open Settings → Coding helper and press Start, or add an AI key.";
+  if (/Cannot reach OpenCode|not reachable|Nothing is answering/i.test(msg)) return "Your coding helper isn't running right now. Open Settings → Coding helper and press Start.";
   if (/401|403|api key|invalid.*key/i.test(msg)) return "The AI service didn't accept the key. Check it in Settings.";
   if (/429|rate|quota/i.test(msg)) return "The AI service is busy or your limit is used up. Try again in a little while.";
   return "Something went wrong. Please try again.";
@@ -376,11 +491,17 @@ function modelMenu(anchor) {
       );
     }
     if (!models.length) {
+      const unreachable = S.models.errors?.some((e) => e.unreachable);
       nodes.push(
         h(
           "div",
           { class: "empty" },
-          S.models.errors?.length ? `Could not load models: ${S.models.errors.map((e) => e.error).join("; ")}` : "No models yet. Start OpenCode (opencode serve) to use its models, or add an API key.",
+          q && S.models.models.length
+            ? "No models match."
+            : S.models.errors?.length
+              ? `Couldn't load models from OpenCode. ${S.models.errors.map((e) => e.error).join(" ")}`
+              : "No models yet. Start OpenCode to use its models, or add an API key.",
+          !q && unreachable ? h("div", { class: "btn-row" }, startOpenCodeButton()) : null,
         ),
       );
     }
@@ -406,6 +527,31 @@ function modelMenu(anchor) {
   );
 }
 
+function startOpenCodeButton(label = simple() ? "Start coding helper" : "Start OpenCode") {
+  return h(
+    "button",
+    {
+      class: "btn sm primary",
+      onclick: async (e) => {
+        e.target.disabled = true;
+        e.target.textContent = "Starting…";
+        try {
+          await post("/api/opencode/start");
+          toast(simple() ? "Your coding helper is running" : "OpenCode server started", "ok");
+          closePopover();
+        } catch (err) {
+          toast(err.message, "err", 9000);
+          e.target.disabled = false;
+          e.target.textContent = label;
+        }
+        refreshOcStatus();
+        loadModels(true);
+      },
+    },
+    label,
+  );
+}
+
 async function pickModel(id) {
   closePopover();
   if (S.current && !S.current.temporary && S.current.messages.length) {
@@ -422,6 +568,7 @@ async function pickModel(id) {
 function newChat(updateHash = true) {
   S.currentId = null;
   S.current = null;
+  S.home = null;
   S.modelOverride = null;
   if (updateHash && location.hash) history.pushState(null, "", location.pathname);
   renderThread();
@@ -436,6 +583,7 @@ async function openConversation(id) {
     const conv = await get(`/api/conversations/${id}`);
     S.currentId = id;
     S.current = conv;
+    S.home = null;
     S.temporary = false;
     renderThread(true);
     renderTopbar();
@@ -445,6 +593,302 @@ async function openConversation(id) {
     toast(e.message, "err");
     newChat();
   }
+}
+
+// ---------------------------------------------------------------- projects
+// A project groups chats and gives them shared instructions, files, an
+// optional project-only memory and a folder for coding-helper jobs.
+async function openProject(id, { quiet = false } = {}) {
+  try {
+    const p = await get(`/api/projects/${id}`);
+    S.home = p;
+    if (!quiet) {
+      S.current = null;
+      S.currentId = null;
+      S.temporary = false;
+    }
+    if (!S.current) {
+      renderThread();
+      messagesEl.scrollTop = 0;
+    }
+    renderTopbar();
+    renderConvList();
+    closeMobileSidebar();
+    if (!quiet) composerInput?.focus();
+  } catch (e) {
+    toast(e.message, "err");
+    newChat();
+  }
+}
+
+const refreshHomeChats = debounce(() => S.home && !S.current && openProject(S.home.id, { quiet: true }), 400);
+
+function projectHome(p) {
+  const chats = p.chats || [];
+  const files = p.files || [];
+  const menuBtn = h("button", { class: "icon-btn", "aria-label": "Project options", onclick: () => projectMenu(menuBtn, p) }, icon("dots"));
+  const fileIn = h("input", { type: "file", multiple: true, hidden: true, accept: ".txt,.md,.markdown,.csv,.json,.html,.css,.js,.ts,.py,.yaml,.yml,.xml,.log,.ini,.toml,text/*" });
+  fileIn.addEventListener("change", async () => {
+    await addProjectFiles(p, [...fileIn.files]);
+    fileIn.value = "";
+  });
+  const card = (title, action, ...body) => h("section", { class: "ph-card" }, h("div", { class: "ph-card-head" }, h("h3", {}, title), action), ...body);
+  return h(
+    "div",
+    { class: "project-home" },
+    h(
+      "header",
+      { class: "ph-head" },
+      projectBadge(p, true),
+      h("div", { class: "ph-titles" }, h("h1", {}, p.name), p.description ? h("p", {}, p.description) : null),
+      menuBtn,
+    ),
+    h(
+      "div",
+      { class: "ph-grid" },
+      h(
+        "div",
+        { class: "ph-main" },
+        h(
+          "div",
+          { class: "ph-start" },
+          icon("chat"),
+          h("span", {}, simple() ? "Type below to start a new chat in this project." : "Type below to start a new chat in this project. It will follow the project's instructions and can use its files."),
+        ),
+        h("h3", { class: "ph-list-title" }, `Chats`, chats.length ? h("span", { class: "count" }, String(chats.length)) : null),
+        chats.length
+          ? h(
+              "div",
+              { class: "ph-chats" },
+              chats.map((c) =>
+                h(
+                  "a",
+                  { class: "ph-chat", href: `#/c/${c.id}` },
+                  h("span", { class: "t" }, c.title),
+                  c.summary ? h("span", { class: "s" }, c.summary) : null,
+                  h("span", { class: "when" }, timeAgo(c.updatedAt)),
+                ),
+              ),
+            )
+          : h("div", { class: "ph-empty" }, "No chats yet. Your first message below starts one."),
+      ),
+      h(
+        "aside",
+        { class: "ph-side" },
+        card(
+          "Instructions",
+          h("button", { class: "btn ghost sm", onclick: () => editInstructions(p) }, p.instructions ? "Edit" : "Add"),
+          p.instructions
+            ? h("p", { class: "ph-instr" }, p.instructions)
+            : h("p", { class: "muted" }, "Tell OpenChat how to behave in this project: tone, goals, things to always or never do."),
+        ),
+        card(
+          "Files",
+          h("button", { class: "btn ghost sm", onclick: () => fileIn.click() }, icon("plus"), "Add"),
+          fileIn,
+          files.length
+            ? h(
+                "ul",
+                { class: "ph-files" },
+                files.map((f) =>
+                  h(
+                    "li",
+                    {},
+                    icon("file"),
+                    h("span", { class: "nm", title: f.name }, f.name),
+                    h("span", { class: "sz" }, fmtChars(f.chars)),
+                    h(
+                      "button",
+                      {
+                        class: "icon-btn xs",
+                        "aria-label": `Remove ${f.name}`,
+                        onclick: async () => {
+                          await del(`/api/projects/${p.id}/files/${f.id}`);
+                          openProject(p.id, { quiet: true });
+                        },
+                      },
+                      icon("x"),
+                    ),
+                  ),
+                ),
+              )
+            : h("p", { class: "muted" }, "Add notes, documents or code as reference. Chats in this project can read them. Text files only."),
+        ),
+        card(
+          "Settings",
+          null,
+          h(
+            "div",
+            { class: "ph-setting" },
+            h("div", {}, h("b", {}, "Memory"), h("span", { class: "muted" }, p.memoryMode === "project" ? "Project-only: chats here don't see your other chats or saved memories." : "Default: uses your saved memories and other chats.")),
+            h(
+              "div",
+              { class: "seg" },
+              [["default", "Default"], ["project", "Project-only"]].map(([v, l]) =>
+                h("button", { class: (p.memoryMode || "default") === v ? "on" : "", onclick: () => updateProject(p, { memoryMode: v }) }, l),
+              ),
+            ),
+          ),
+          h(
+            "div",
+            { class: "ph-setting" },
+            h("div", {}, h("b", {}, simple() ? "Folder for the coding helper" : "Project folder"), h("span", { class: "muted" }, p.directory || (simple() ? "Not set: uses the default folder." : "Not set: coding tasks use the default folder."))),
+            h("button", { class: "btn sm", onclick: () => editFolder(p) }, p.directory ? "Change" : "Set"),
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+function fmtChars(n = 0) {
+  return n > 1e6 ? `${(n / 1e6).toFixed(1)}M chars` : n > 1000 ? `${Math.round(n / 1000)}k chars` : `${n} chars`;
+}
+
+async function updateProject(p, body) {
+  try {
+    await patch(`/api/projects/${p.id}`, body);
+    await loadProjects();
+    if (S.home?.id === p.id) openProject(p.id, { quiet: true });
+  } catch (e) {
+    toast(e.message, "err");
+  }
+}
+
+async function addProjectFiles(p, files) {
+  for (const f of files) {
+    if (f.size > 2 * 1024 * 1024) {
+      toast(`${f.name} is over 2 MB. Add a smaller text file.`, "err");
+      continue;
+    }
+    const text = await f.text();
+    if (/\u0000/.test(text.slice(0, 4000))) {
+      toast(`${f.name} isn't a text file. PDFs and Word files aren't supported yet: copy the text into a .txt file instead.`, "err", 6000);
+      continue;
+    }
+    try {
+      await post(`/api/projects/${p.id}/files`, { name: f.name, mime: f.type, text });
+    } catch (e) {
+      toast(e.message, "err");
+    }
+  }
+  openProject(p.id, { quiet: true });
+}
+
+function editInstructions(p) {
+  const ta = h("textarea", { class: "textarea", rows: 10, maxlength: 8000, placeholder: "e.g. This project is my bakery's website. Keep the tone warm and simple. Prices are in euros. Never change the logo." }, p.instructions || "");
+  const { close } = dialog({
+    title: `Instructions for ${p.name}`,
+    wide: true,
+    body: [h("p", {}, "Every chat in this project follows these, on top of your general custom instructions."), ta],
+    actions: [
+      h("button", { class: "btn", onclick: () => close() }, "Cancel"),
+      h("button", { class: "btn primary", onclick: async () => (await updateProject(p, { instructions: ta.value }), close()) }, "Save"),
+    ],
+  });
+}
+
+function editFolder(p) {
+  const inp = h("input", { class: "input", value: p.directory || "", placeholder: "e.g. /home/you/projects/bakery-site" });
+  const { close } = dialog({
+    title: "Project folder",
+    body: [h("p", {}, "The folder on this computer where the coding helper should work for this project. Leave empty to use the default folder."), inp],
+    actions: [
+      h("button", { class: "btn", onclick: () => close() }, "Cancel"),
+      h("button", { class: "btn primary", onclick: async () => (await updateProject(p, { directory: inp.value.trim() }), close()) }, "Save"),
+    ],
+  });
+}
+
+function projectMenu(anchor, p) {
+  popover(
+    anchor,
+    menuItems([
+      { icon: "edit", text: "Edit name & icon", onClick: () => projectDialog({ project: p }) },
+      { icon: "pin", text: p.pinned ? "Unpin" : "Pin to top", onClick: () => updateProject(p, { pinned: !p.pinned }) },
+      "-",
+      { icon: "trash", text: "Delete project", danger: true, onClick: () => deleteProject(p) },
+    ]),
+    { align: "end" },
+  );
+}
+
+async function deleteProject(p) {
+  const n = (p.chats || []).length || p.chatCount || 0;
+  let deleteChats = false;
+  if (n) {
+    const choice = await new Promise((resolve) => {
+      const { close } = dialog({
+        title: `Delete “${p.name}”?`,
+        onClose: () => resolve(null),
+        body: [h("p", {}, `It has ${n} ${n === 1 ? "chat" : "chats"}. You can keep them (they move to your normal chat list) or delete them too. Files and instructions are deleted either way.`)],
+        actions: [
+          h("button", { class: "btn", onclick: () => (resolve("keep"), close()) }, "Keep the chats"),
+          h("button", { class: "btn danger solid", onclick: () => (resolve("delete"), close()) }, "Delete chats too"),
+        ],
+      });
+    });
+    if (!choice) return;
+    deleteChats = choice === "delete";
+  } else if (!(await confirmDialog({ title: `Delete “${p.name}”?`, message: "Its files and instructions will be deleted.", confirmText: "Delete", danger: true }))) return;
+  await del(`/api/projects/${p.id}${deleteChats ? "?deleteChats=1" : ""}`);
+  toast("Project deleted", "ok");
+  await Promise.all([loadProjects(), loadConversations()]);
+  newChat();
+}
+
+const EMOJIS = ["", "📁", "💡", "🚀", "🧪", "📚", "✍️", "🎨", "💼", "🏠", "🛒", "🎮", "🌱", "🍳", "✈️", "💰", "❤️", "🔧"];
+
+function projectDialog({ project = null, moveChat = null } = {}) {
+  const editing = !!project;
+  const state = { emoji: project?.emoji || "", color: project?.color || "accent", memoryMode: project?.memoryMode || "default" };
+  const name = h("input", { class: "input", value: project?.name || "", placeholder: "e.g. Bakery website, Trip to Lisbon, Thesis", maxlength: 80 });
+  const desc = h("input", { class: "input", value: project?.description || "", placeholder: "Optional: what is this project about?", maxlength: 300 });
+  const preview = h("span");
+  const drawPreview = () => fill(preview, projectBadge({ emoji: state.emoji, color: state.color }, true));
+  const emojiRow = h("div", { class: "emoji-row" });
+  const colorRow = h("div", { class: "color-row" });
+  const drawPickers = () => {
+    fill(emojiRow, ...EMOJIS.map((e) => h("button", { class: `emoji-opt ${state.emoji === e ? "on" : ""}`, "aria-label": e || "Folder icon", onclick: () => ((state.emoji = e), drawPickers()) }, e || icon("folder"))));
+    fill(colorRow, ...(S.projectColors.length ? S.projectColors : ["accent"]).map((c) => h("button", { class: `color-opt c-${c} ${state.color === c ? "on" : ""}`, "aria-label": c, onclick: () => ((state.color = c), drawPickers()) })));
+    drawPreview();
+  };
+  drawPickers();
+  const memSeg = h("div", { class: "seg" });
+  const drawMem = () => fill(memSeg, ...[["default", "Default"], ["project", "Project-only"]].map(([v, l]) => h("button", { class: state.memoryMode === v ? "on" : "", onclick: () => ((state.memoryMode = v), drawMem()) }, l)));
+  drawMem();
+  const submit = async () => {
+    const body = { name: name.value.trim() || "Untitled project", description: desc.value.trim(), emoji: state.emoji, color: state.color, memoryMode: state.memoryMode };
+    try {
+      const p = editing ? await patch(`/api/projects/${project.id}`, body) : await post("/api/projects", body);
+      close();
+      if (moveChat) await patch(`/api/conversations/${moveChat.id}`, { projectId: p.id }).then(upsertConv);
+      await loadProjects();
+      if (editing && S.home?.id === p.id) openProject(p.id, { quiet: true });
+      else if (!editing && !moveChat) location.hash = `#/p/${p.id}`;
+      if (moveChat) toast(`Moved to ${p.name}`, "ok");
+    } catch (e) {
+      toast(e.message, "err");
+    }
+  };
+  name.addEventListener("keydown", (e) => e.key === "Enter" && submit());
+  const { close } = dialog({
+    title: editing ? "Edit project" : "New project",
+    body: [
+      h("div", { class: "proj-name-row" }, preview, name),
+      h("div", { class: "field" }, h("label", {}, "Icon"), emojiRow),
+      h("div", { class: "field" }, h("label", {}, "Colour"), colorRow),
+      h("div", { class: "field" }, h("label", {}, "Description"), desc),
+      h(
+        "div",
+        { class: "field" },
+        h("label", {}, "Memory"),
+        memSeg,
+        h("span", { class: "hint" }, "Project-only keeps this project separate: its chats don't see your other chats or saved memories, and nothing leaks out."),
+      ),
+    ],
+    actions: [h("button", { class: "btn", onclick: () => close() }, "Cancel"), h("button", { class: "btn primary", onclick: submit }, editing ? "Save" : "Create project")],
+  });
 }
 
 // ---------------------------------------------------------------- thread
@@ -459,6 +903,12 @@ function scrollToBottom(force = false) {
 }
 
 function renderThread(jump = false) {
+  updatePlaceholder();
+  if (S.home && !S.current) {
+    threadEl = null;
+    fill(messagesEl, projectHome(S.home));
+    return;
+  }
   if (!S.current || !S.current.messages.length) {
     threadEl = null;
     fill(messagesEl, emptyState());
@@ -496,9 +946,17 @@ function emptyState() {
       {},
       simple() ? (name ? `Hi ${name}! What can I help with?` : "Hi! What can I help with?") : name ? `What are we working on, ${name}?` : "Chat, plan, and hand work to OpenCode.",
       S.temporary ? " This chat won't be saved." : "",
-      S.ocChecked && !S.oc.connected ? (simple() ? " (Your coding helper isn't running. I can still chat.)" : " OpenCode is offline: start it with “opencode serve”.") : "",
     ),
-    h("button", { class: "btn talk-big", onclick: openVoice }, icon("waves"), "Talk to me instead"),
+    S.ocChecked && !S.oc.connected && S.settings.agents.opencode.enabled
+      ? h(
+          "div",
+          { class: "offline-note" },
+          h("span", { class: `dot ${S.oc.starting ? "busy" : "bad"}` }),
+          h("span", {}, S.oc.starting ? (simple() ? "Starting your coding helper…" : "Starting OpenCode…") : simple() ? "Your coding helper isn't running." : "OpenCode's server isn't running."),
+          S.oc.starting ? null : startOpenCodeButton(simple() ? "Start it" : "Start OpenCode"),
+        )
+      : null,
+    h("button", { class: "btn talk-big", onclick: openVoice }, icon("waves"), "Talk instead"),
     h(
       "div",
       { class: "starters" },
@@ -531,26 +989,29 @@ function renderMessage(m, isLast) {
     const actions = h(
       "div",
       { class: "msg-actions" },
+      showTime ? h("span", { class: "meta" }, fmtTime(m.createdAt)) : null,
       h("button", { class: "icon-btn", title: "Copy", "aria-label": "Copy", onclick: () => copyText(m.content) }, icon("copy")),
       !m.direct ? h("button", { class: "icon-btn", title: "Edit and resend", "aria-label": "Edit", onclick: () => editMessage(m, el) }, icon("edit")) : null,
     );
+    const tags = [
+      m.voice ? h("span", { class: "chip" }, icon("mic"), "spoken") : null,
+      m.delegate ? h("span", { class: "chip" }, simple() ? "→ coding helper" : "→ opencode") : null,
+      m.direct ? h("span", { class: "chip" }, simple() ? "sent to coding helper" : "sent to opencode") : null,
+    ].filter(Boolean);
     const el = h(
       "div",
       { class: "msg user", "data-id": m.id },
       h(
         "div",
-        { class: "who" },
-        "you",
-        showTime ? h("span", { class: "time" }, fmtTime(m.createdAt)) : null,
-        m.voice ? h("span", { class: "chip" }, "🎙 spoken") : null,
-        m.delegate ? h("span", { class: "chip" }, simple() ? "→ coding helper" : "→ opencode") : null,
+        { class: "user-col" },
+        tags.length ? h("div", { class: "user-tags" }, tags) : null,
+        m.attachments?.length
+          ? h("div", { class: "attachments" }, m.attachments.map((a) => (a.kind === "image" && a.dataUrl ? h("img", { src: a.dataUrl, alt: a.name }) : h("span", { class: "chip" }, icon("file"), a.name))))
+          : null,
+        m.content ? h("div", { class: "bubble" }, m.content) : null,
+        actions,
       ),
-      h("div", { class: "bubble" }, m.content),
-      m.attachments?.length
-        ? h("div", { class: "attachments" }, m.attachments.map((a) => (a.kind === "image" && a.dataUrl ? h("img", { src: a.dataUrl, alt: a.name }) : h("span", { class: "chip" }, a.name))))
-        : null,
       (m.tasks || []).map((id) => taskCardFor(id)),
-      actions,
     );
     return el;
   }
@@ -667,7 +1128,7 @@ function editMessage(m, el) {
   const bubble = el.querySelector(".bubble");
   const box = h(
     "div",
-    {},
+    { class: "edit-box" },
     ta,
     h(
       "div",
@@ -699,7 +1160,8 @@ async function send(extra = {}) {
     content,
     attachments: attachments.filter((a) => a.kind === "image").map(({ kind, name, mime, dataUrl, size }) => ({ kind, name, mime, dataUrl, size })),
     model: currentModelId() || undefined,
-    temporary: !S.current && S.temporary,
+    temporary: !S.current && !S.home && S.temporary,
+    projectId: !S.current && S.home ? S.home.id : undefined,
     delegate: S.delegate && !extra.regenerate,
     ...extra,
   };
@@ -741,6 +1203,7 @@ function onStart(evt, hint = {}) {
   if (!S.current || S.current.id !== conv.id) {
     S.current = { ...conv, messages: [] };
     S.currentId = conv.id;
+    S.home = null;
     if (!conv.temporary) history.replaceState(null, "", `#/c/${conv.id}`);
   }
   S.current.temporary = conv.temporary;
@@ -1257,9 +1720,20 @@ function renderComposerBar() {
     sendBtn,
   );
   composerEl.classList.toggle("delegate", S.delegate);
-  composerInput.placeholder = S.delegate ? "Describe what OpenCode should do. OpenChat will write the detailed prompt…" : simple() ? "Ask me anything…" : "Message OpenChat…  (/ for commands)";
+  updatePlaceholder();
   disclaimerEl.textContent = simple() ? "OpenChat can make mistakes. Check important things." : "OpenChat can make mistakes. OpenCode edits files on your machine: review what it does.";
   updateSendButton();
+}
+
+function updatePlaceholder() {
+  if (!composerInput) return;
+  composerInput.placeholder = S.delegate
+    ? "Describe what OpenCode should do. OpenChat will write the detailed prompt…"
+    : S.home && !S.current
+      ? `New chat in ${S.home.name}…`
+      : simple()
+        ? "Ask me anything…"
+        : "Message OpenChat…  (/ for commands)";
 }
 
 function updateSendButton() {
@@ -1378,7 +1852,7 @@ async function onSubmit() {
 
 async function directTask(prompt) {
   try {
-    const r = await post("/api/tasks/direct", { prompt, conversationId: S.current?.id, temporary: !S.current && S.temporary });
+    const r = await post("/api/tasks/direct", { prompt, conversationId: S.current?.id, temporary: !S.current && !S.home && S.temporary, projectId: !S.current && S.home ? S.home.id : undefined });
     S.tasks.set(r.task.id, r.task);
     if (!S.current || S.current.id !== r.conversation.id) {
       history.replaceState(null, "", `#/c/${r.conversation.id}`);
@@ -1706,6 +2180,7 @@ function onServerEvent({ type, data }) {
   switch (type) {
     case "conversation.updated":
       upsertConv(data);
+      if (S.home && data.projectId === S.home.id) refreshHomeChats();
       if (data.id === S.currentId && !S.sending && ![...S.live.values()].some((l) => l.convId === data.id)) refreshCurrent();
       break;
     case "conversation.deleted":
@@ -1730,6 +2205,11 @@ function onServerEvent({ type, data }) {
       if (S.panelOpen && S.panelTab === "tasks" && !document.querySelector(`.panel [data-task-id="${data.id}"]`)) renderPanel();
       break;
     }
+    case "project.updated":
+    case "project.deleted":
+      loadProjects();
+      if (S.home && data.id === S.home.id && type === "project.updated" && !document.querySelector(".modal-backdrop")) openProject(S.home.id, { quiet: true });
+      break;
     case "question.asked":
       S.questions.push(data);
       renderQuestions();

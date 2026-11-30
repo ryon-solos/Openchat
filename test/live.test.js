@@ -18,7 +18,7 @@ process.env.OPENCHAT_SUMMARY_DELAY_MS = "50";
 process.env.OPENCHAT_NO_AUTO_UPDATE = "1";
 
 // ---- fake Gemini (WebSocket Live endpoint + REST) ----
-const gemini = { setups: [], audioChunks: 0, toolResponses: [], clientContents: [], sockets: [] };
+const gemini = { setups: [], audioChunks: 0, toolResponses: [], clientContents: [], texts: [], sockets: [], dropAfterTool: 0 };
 const gserver = http.createServer((req, res) => {
   if (req.url.startsWith("/rest/models?")) {
     res.writeHead(200, { "content-type": "application/json" });
@@ -51,8 +51,18 @@ gserver.on("upgrade", (req, socket, head) => {
         sendBin({ serverContent: { inputTranscription: { text: "about cats." } } });
         sendBin({ toolCall: { functionCalls: [{ id: "call-1", name: "ask_coding_helper", args: { title: "Cat website", instructions: "Create a one-page website about cats in a new folder called cats-site." } }] } });
       }
+    } else if (msg.realtimeInput?.text) {
+      gemini.texts.push(msg.realtimeInput.text);
+      if (/what are my projects/.test(msg.realtimeInput.text))
+        sendBin({ toolCall: { functionCalls: [{ id: "call-p", name: "my_projects", args: {} }] } });
     } else if (msg.toolResponse) {
       gemini.toolResponses.push(msg.toolResponse);
+      if (gemini.dropAfterTool > 0) {
+        // What real Gemini does now and then right after a function call.
+        gemini.dropAfterTool--;
+        ws.close(1007, "The audio content type (CONTENT_TYPE_AUDIO) is not supported for this model configuration.");
+        return;
+      }
       sendBin({ serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: Buffer.alloc(4800).toString("base64") } }] } } });
       sendBin({ serverContent: { outputTranscription: { text: "Okay, I've asked your coding helper to build it." } } });
       sendBin({ serverContent: { interrupted: true } });
@@ -162,8 +172,8 @@ test("voice: talk, the assistant starts an OpenCode job, gets interrupted, and t
 
   // The job runs in OpenCode; when it finishes the voice model is told, so it can say so.
   await waitFor(async () => (await call("GET", `/api/tasks/${taskId}`)).data.status === "completed", 6000, "task done");
-  const note = await waitFor(() => gemini.clientContents.find((cc) => /finished the job "Cat website"/.test(cc.turns[0].parts[0].text)), 4000, "completion note");
-  assert.equal(note.turnComplete, true);
+  await waitFor(() => gemini.texts.find((t) => /finished the job "Cat website"/.test(t)), 4000, "completion note");
+  assert.equal(gemini.clientContents.length, 0, "nothing is sent as clientContent mid-call (newer live models reject it)");
 
   const convId = c.events.find((e) => e.type === "conversation").id;
   const conv = (await call("GET", `/api/conversations/${convId}`)).data;
@@ -200,10 +210,41 @@ test("memories saved elsewhere are pushed into a running voice session", async (
   const c = connectLive();
   await c.opened;
   await waitFor(() => c.events.find((e) => e.type === "ready"), 4000, "ready");
-  const before = gemini.clientContents.length;
+  const textsBefore = gemini.texts.length;
   await call("POST", "/api/memory", { text: "Robin is allergic to peanuts." });
-  const note = await waitFor(() => gemini.clientContents.slice(before).find((cc) => /allergic to peanuts/.test(cc.turns[0].parts[0].text)), 3000, "memory note");
-  assert.equal(note.turnComplete, false, "a silent context update, not a prompt to speak");
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(gemini.texts.length, textsBefore, "a silent update does not prompt the model to speak");
+  const respBefore = gemini.toolResponses.length;
+  c.ws.send(JSON.stringify({ type: "text", text: "what are my projects?" }));
+  const resp = await waitFor(() => gemini.toolResponses.slice(respBefore)[0], 3000, "tool response");
+  assert.match(resp.functionResponses[0].response.context_updates, /allergic to peanuts/, "the update rides along with the next function result");
+  c.ws.close();
+});
+
+test("a call Gemini drops after a function call reconnects with the conversation so far", async () => {
+  const p = (await call("POST", "/api/projects", { name: "Garden planner", description: "Plan the spring vegetable garden" })).data;
+  const c = connectLive();
+  await c.opened;
+  await waitFor(() => c.events.find((e) => e.type === "ready"), 4000, "ready");
+  const setupsBefore = gemini.setups.length;
+  gemini.dropAfterTool = 1;
+  c.ws.send(JSON.stringify({ type: "text", text: "what are my projects?" }));
+  await waitFor(() => c.events.filter((e) => e.type === "ready").length >= 2, 5000, "reconnected");
+  assert.ok(c.events.some((e) => e.type === "reconnecting"), "client is told it is reconnecting");
+  assert.ok(!c.events.some((e) => e.type === "closed"), "the call is not ended");
+  const resumed = gemini.setups[setupsBefore];
+  assert.match(resumed.systemInstruction.parts[0].text, /This call so far[\s\S]*what are my projects/);
+  assert.match(resumed.systemInstruction.parts[0].text, /Garden planner/, "voice knows the user's projects");
+  const projResp = gemini.toolResponses.at(-1).functionResponses[0];
+  assert.equal(projResp.name, "my_projects");
+  assert.equal(projResp.response.projects[0].name, "Garden planner");
+
+  // A model that keeps failing is swapped for the next best one.
+  gemini.dropAfterTool = 1;
+  c.ws.send(JSON.stringify({ type: "text", text: "what are my projects?" }));
+  await waitFor(() => c.events.filter((e) => e.type === "ready").length >= 3, 5000, "second reconnect");
+  assert.notEqual(gemini.setups.at(-1).model, resumed.model, "falls back to another live model after repeated drops");
+  await call("DELETE", `/api/projects/${p.id}`);
   c.ws.close();
 });
 

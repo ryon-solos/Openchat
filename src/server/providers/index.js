@@ -29,7 +29,16 @@ export class ModelCatalog {
     let opencodeDefault = null;
     if (settings.agents.opencode.enabled) {
       try {
-        const { providers, default: defaults } = await this.registry.opencode.providers(settings.agents.opencode.chatDirectory);
+        const oc = this.registry.opencode;
+        let res;
+        try {
+          res = await oc.providers(settings.agents.opencode.chatDirectory);
+        } catch (err) {
+          // Nothing listening: start `opencode serve` (if allowed) and try once more.
+          if (err.status !== 0 || !(await oc.ensureRunning())) throw err;
+          res = await oc.providers(settings.agents.opencode.chatDirectory);
+        }
+        const { providers, default: defaults } = res;
         for (const p of providers) {
           for (const m of Object.values(p.models || {})) {
             if (m.status === "deprecated") continue;
@@ -51,7 +60,8 @@ export class ModelCatalog {
           }
         }
       } catch (err) {
-        errors.push({ source: "opencode", error: err.message });
+        const extra = this.registry.opencode.lastStartError && err.status === 0 ? ` Tried to start it: ${this.registry.opencode.lastStartError}` : "";
+        errors.push({ source: "opencode", error: err.message + extra, unreachable: err.status === 0, status: err.status });
       }
     }
     for (const c of settings.connections) {
@@ -67,7 +77,7 @@ export class ModelCatalog {
 
   async resolve(selected) {
     const settings = this.getSettings();
-    const { models, opencodeDefault } = await this.list();
+    const { models, opencodeDefault, errors } = await this.list();
     let sel = selected || settings.model.selected;
     if (!sel || !models.some((m) => m.id === sel)) {
       // An explicit pick that is merely missing from the catalog (e.g. OpenCode
@@ -77,7 +87,9 @@ export class ModelCatalog {
     const parsed = parseSelection(sel);
     if (!parsed) {
       throw Object.assign(
-        new Error("No chat model available. Start OpenCode (`opencode serve`) or add an API key in Settings → Models & API keys."),
+        new Error(
+          `No chat model available.${errors.length ? ` ${errors.map((e) => e.error).join(" ")}` : ""} Start OpenCode from Settings → Coding helper, or add an API key in Settings → Models & API keys.`,
+        ),
         { status: 400 },
       );
     }

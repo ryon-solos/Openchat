@@ -1,6 +1,6 @@
 // Settings modal. Every control saves immediately (debounced) via PATCH /api/settings.
 import { get, post, patch, del } from "./api.js";
-import { h, fill, icon, toast, confirmDialog, copyText, debounce } from "./ui.js";
+import { h, fill, icon, toast, confirmDialog, copyText, debounce, dialog } from "./ui.js";
 import { THEMES, applyAppearance } from "./theme.js";
 
 // [id, label, simple-mode label, icon, advanced-only]
@@ -10,7 +10,7 @@ const ALL_SECTIONS = [
   ["personalization", "Personalization", "About you", "user"],
   ["memory", "Memory", "Memory", "brain"],
   ["live", "Live voice", "Live voice", "waves"],
-  ["agents", "Coding agents", "Coding helper", "terminal"],
+  ["agents", "Coding helper", "Coding helper", "terminal"],
   ["models", "Models & API keys", "AI models & keys", "cpu", true],
   ["delegation", "Delegation", "Delegation", "share", true],
   ["mcp", "MCP & integrations", "MCP & integrations", "plug", true],
@@ -24,16 +24,46 @@ const showAdv = () => !isSimple() || S().general.showAdvanced;
 const visibleSections = () => ALL_SECTIONS.filter((x) => !x[4] || showAdv()).map(([id, full, simpleLabel, ic]) => [id, isSimple() ? simpleLabel : full, ic]);
 let SECTIONS = ALL_SECTIONS.map(([id, l, , ic]) => [id, l, ic]);
 
+// Extra words people search for that don't appear in a section's labels.
+const KEYWORDS = {
+  general: "language enter send notifications sound simple beginner advanced dictation voice speed",
+  appearance: "theme dark light color colour font size density width timestamps code wrap look",
+  personalization: "name nickname call me occupation about custom instructions style tone traits emoji length personality",
+  memory: "remember forget import export chatgpt claude history",
+  live: "voice talk gemini speak microphone call audio key",
+  agents: "opencode coding helper server start port password binary folder",
+  models: "model api key openai anthropic openrouter provider llm",
+  delegation: "tasks confirm permissions approve context",
+  mcp: "integrations tools opencode access",
+  updates: "update upgrade version new automatic",
+  data: "export import delete archive history clear backup",
+  shortcuts: "keyboard keys hotkeys",
+  about: "version help",
+};
+
 let ctx = null;
 let current = "general";
-let bodyEl, headTitle, savedEl, navEl;
+let query = "";
+let searchToken = 0;
+let bodyEl, headTitle, savedEl, navEl, searchEl;
 
 export function openSettings(section, context) {
   ctx = context;
   current = section && SECTIONS.some(([id]) => id === section) ? section : current;
   const root = document.getElementById("modal-root");
   root.querySelector(".settings-backdrop")?.remove();
-  navEl = h("nav", { class: "settings-nav", "aria-label": "Settings sections" }, h("h2", {}, "settings"));
+  navEl = h("nav", { class: "settings-nav", "aria-label": "Settings sections" });
+  query = "";
+  searchEl = h("input", { class: "input", type: "search", placeholder: "Search settings", "aria-label": "Search settings" });
+  searchEl.addEventListener(
+    "input",
+    debounce(() => {
+      query = searchEl.value.trim();
+      renderNav();
+      if (query) renderSearch();
+      else renderSection();
+    }, 160),
+  );
   headTitle = h("h3", {});
   savedEl = h("span", { class: "saved" }, "saved ✓");
   bodyEl = h("div", { class: "settings-body" });
@@ -45,7 +75,15 @@ export function openSettings(section, context) {
   const onKey = (e) => {
     if (e.key === "Escape" && !document.querySelector(".modal.small")) {
       e.stopPropagation();
-      close();
+      if (query) {
+        searchEl.value = query = "";
+        renderNav();
+        renderSection();
+      } else close();
+    } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
+      e.preventDefault();
+      searchEl.focus();
+      searchEl.select();
     }
   };
   const backdrop = h(
@@ -62,6 +100,7 @@ export function openSettings(section, context) {
   document.addEventListener("keydown", onKey, true);
   renderNav();
   renderSection();
+  if (matchMedia("(min-width: 821px)").matches) searchEl.focus();
 }
 
 function renderNav() {
@@ -73,10 +112,17 @@ function renderNav() {
     renderNav();
     renderSection();
   });
+  const go = (id) => {
+    current = id;
+    if (query) searchEl.value = query = "";
+    renderNav();
+    renderSection();
+  };
   fill(
     navEl,
-    h("h2", {}, "settings"),
-    ...SECTIONS.map(([id, label, ic]) => h("button", { class: current === id ? "active" : "", onclick: () => ((current = id), renderNav(), renderSection()) }, icon(ic), label)),
+    h("h2", {}, "Settings"),
+    h("div", { class: "search settings-search" }, icon("search"), searchEl),
+    ...SECTIONS.map(([id, label, ic]) => h("button", { class: !query && current === id ? "active" : "", onclick: () => go(id) }, icon(ic), h("span", {}, label))),
     isSimple() ? h("label", { class: "adv-toggle" }, h("span", { class: "switch" }, advInput, h("span")), "Show advanced settings") : null,
   );
 }
@@ -185,9 +231,63 @@ function renderSection() {
   headTitle.textContent = label;
   fill(bodyEl);
   const fn = { general, appearance, personalization, memory, live, models, agents, delegation, mcp, updates, data, shortcuts, about }[current];
+  const token = ++searchToken;
   const out = fn();
-  if (out instanceof Promise) out.then((nodes) => fill(bodyEl, ...[].concat(nodes)));
+  if (out instanceof Promise) out.then((nodes) => token === searchToken && fill(bodyEl, ...[].concat(nodes)));
   else fill(bodyEl, ...[].concat(out));
+  bodyEl.scrollTop = 0;
+}
+
+// Search: render every section off-screen, keep the rows whose text matches,
+// and show them grouped by section. The rows are the real controls.
+async function renderSearch() {
+  const token = ++searchToken;
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  const matches = (txt) => words.every((w) => txt.includes(w));
+  headTitle.textContent = `Search: “${query}”`;
+  const fns = { general, appearance, personalization, memory, live, models, agents, delegation, mcp, updates, data, shortcuts, about };
+  const groups = [];
+  for (const [id, label, ic] of SECTIONS) {
+    let nodes;
+    try {
+      nodes = [].concat(await fns[id]());
+    } catch {
+      continue;
+    }
+    if (token !== searchToken) return;
+    const box = h("div", {}, ...nodes.filter(Boolean));
+    const rows = [...box.querySelectorAll(".s-row, .s-stack")].filter((el) => matches(el.textContent.toLowerCase()));
+    for (const sec of box.querySelectorAll(".s-section")) {
+      const head = sec.querySelector(":scope > h4");
+      if (head && matches(head.textContent.toLowerCase())) for (const el of sec.querySelectorAll(".s-row, .s-stack")) if (!rows.includes(el)) rows.push(el);
+    }
+    const sectionHit = matches(`${label} ${KEYWORDS[id] || ""}`.toLowerCase());
+    if (!rows.length && !sectionHit) continue;
+    groups.push(
+      h(
+        "div",
+        { class: "s-section search-group" },
+        h(
+          "button",
+          {
+            class: "search-group-head",
+            onclick: () => {
+              current = id;
+              searchEl.value = query = "";
+              renderNav();
+              renderSection();
+            },
+          },
+          icon(ic),
+          h("span", {}, label),
+          h("span", { class: "go" }, "Open section", icon("arrowRight")),
+        ),
+        ...rows.slice(0, 12),
+      ),
+    );
+  }
+  if (token !== searchToken) return;
+  fill(bodyEl, ...(groups.length ? groups : [h("div", { class: "empty-note" }, `No settings match “${query}”.`)]));
   bodyEl.scrollTop = 0;
 }
 
@@ -372,10 +472,35 @@ async function memory() {
       "Saved memories",
       "Click a memory to edit it.",
       list,
-      h("div", { style: { display: "flex", gap: "8px", marginTop: "10px" } }, add, h("button", { class: "btn", onclick: doAdd }, "Add")),
+      h("div", { class: "inline-form" }, add, h("button", { class: "btn", onclick: doAdd }, "Add")),
+    ),
+    section(
+      "Import & export",
+      "Bring memories over from ChatGPT, Claude, Gemini or a notes file, or save yours as a file.",
       h(
         "div",
-        { style: { marginTop: "12px" } },
+        { class: "btn-row" },
+        h("button", { class: "btn primary", onclick: () => importMemoriesDialog(draw) }, icon("upload"), "Import memories"),
+        h(
+          "button",
+          {
+            class: "btn",
+            onclick: async () => {
+              const items = (await get("/api/memory")).items;
+              ctx.download("openchat-memories.json", JSON.stringify({ memories: items.map((m) => ({ text: m.text, createdAt: m.createdAt })) }, null, 2));
+            },
+          },
+          icon("download"),
+          "Export memories",
+        ),
+      ),
+    ),
+    section(
+      null,
+      null,
+      h(
+        "div",
+        {},
         h(
           "button",
           {
@@ -392,6 +517,91 @@ async function memory() {
       ),
     ),
   ];
+}
+
+// Paste or open a file, preview what will be saved, then import.
+function importMemoriesDialog(onDone) {
+  const ta = h("textarea", {
+    class: "textarea",
+    rows: 8,
+    placeholder: "Paste your memories here: one per line, a bulleted list, or a JSON export.",
+  });
+  const fileIn = h("input", { type: "file", accept: ".txt,.md,.json,.csv,text/*,application/json", hidden: true });
+  const preview = h("div", { class: "import-preview" });
+  let items = [];
+  const checks = [];
+  const importBtn = h("button", { class: "btn primary", disabled: true }, "Import");
+  const updateBtn = () => {
+    const n = checks.filter((c) => c.checked).length;
+    importBtn.disabled = !n;
+    importBtn.textContent = n ? `Import ${n} ${n === 1 ? "memory" : "memories"}` : "Import";
+  };
+  const parse = debounce(async () => {
+    if (!ta.value.trim()) {
+      items = [];
+      fill(preview);
+      checks.length = 0;
+      return updateBtn();
+    }
+    items = (await post("/api/memory/import", { text: ta.value, dryRun: true })).items;
+    checks.length = 0;
+    fill(
+      preview,
+      items.length
+        ? h("div", { class: "import-head" }, h("b", {}, `${items.length} found`), h("span", { class: "muted" }, "Untick anything you don't want to keep."))
+        : h("div", { class: "empty-note" }, "No memories found in that text yet."),
+      ...items.map((t) => {
+        const c = h("input", { type: "checkbox", checked: true, onchange: updateBtn });
+        checks.push(c);
+        return h("label", { class: "import-item" }, c, h("span", {}, t));
+      }),
+    );
+    updateBtn();
+  }, 250);
+  ta.addEventListener("input", parse);
+  fileIn.addEventListener("change", async () => {
+    const f = fileIn.files[0];
+    if (!f) return;
+    if (f.size > 2 * 1024 * 1024) return toast("That file is too big (over 2 MB).", "err");
+    ta.value = await f.text();
+    parse();
+  });
+  const { close } = dialog({
+    title: "Import memories",
+    wide: true,
+    body: [
+      h(
+        "details",
+        { class: "how-to" },
+        h("summary", {}, "Where do I get my memories?"),
+        h(
+          "ul",
+          {},
+          h("li", {}, h("b", {}, "ChatGPT: "), "Settings → Personalization → Memory → Manage. Select the list, copy it, and paste it here."),
+          h("li", {}, h("b", {}, "Any assistant: "), "ask it “List everything you remember about me, one fact per line”, then paste the answer here."),
+          h("li", {}, h("b", {}, "OpenChat: "), "use a memories file or a full export from another computer."),
+        ),
+      ),
+      ta,
+      h("div", { class: "btn-row" }, h("button", { class: "btn", onclick: () => fileIn.click() }, icon("file"), "Open a file…"), fileIn),
+      preview,
+    ],
+    actions: [h("button", { class: "btn", onclick: () => close() }, "Cancel"), importBtn],
+  });
+  importBtn.addEventListener("click", async () => {
+    const chosen = items.filter((_, i) => checks[i]?.checked);
+    if (!chosen.length) return;
+    importBtn.disabled = true;
+    try {
+      const r = await post("/api/memory/import", { items: chosen });
+      toast(`Imported ${r.added} ${r.added === 1 ? "memory" : "memories"}${r.skipped ? ` (${r.skipped} already saved)` : ""}`, "ok");
+      close();
+      onDone?.();
+    } catch (e) {
+      toast(e.message, "err");
+      importBtn.disabled = false;
+    }
+  });
 }
 
 async function models() {
@@ -553,17 +763,35 @@ async function agentsSimple() {
   const refresh = async () => {
     await ctx.refreshOcStatus();
     const s = ctx.getState().oc;
-    fill(statusEl, h("span", { class: `dot ${s.connected ? "ok" : "bad"}` }), h("b", {}, s.connected ? "Connected and ready" : "Not running"));
+    fill(
+      statusEl,
+      h("span", { class: `dot ${s.connected ? "ok" : s.starting ? "busy" : "bad"}` }),
+      h("b", {}, s.connected ? "Connected and ready" : s.starting ? "Starting…" : "Not running"),
+    );
     startBtn.hidden = !!s.connected;
+    whyEl.hidden = !!s.connected || !(s.startError || s.error);
+    startRow.hidden = noteEl.hidden = !!s.connected;
+    fill(whyEl, s.startError || s.error || "");
   };
+  const whyEl = h("div", { class: "why", hidden: true });
+  const startRow = h("div", { class: "btn-row", hidden: true }, startBtn);
+  const noteEl = h("p", { class: "fine", hidden: true }, "Having OpenCode open in a terminal isn't enough: OpenChat needs OpenCode's server. Press Start (or keep “Start it automatically” on) and OpenChat runs it for you in the background.");
   refresh();
   return [
     section(
       "Your coding helper",
       "OpenChat uses OpenCode as its coding helper: it does the real work on your computer when you ask for things like a website or a fix. You don't need to open it yourself.",
-      h("div", { class: "card" }, statusEl, h("div", { style: { marginTop: "10px" } }, startBtn)),
+      h(
+        "div",
+        { class: "card status-card" },
+        statusEl,
+        whyEl,
+        startRow,
+        noteEl,
+      ),
       toggle("agents.opencode.autoStart", "Start it automatically", "Recommended. OpenChat starts your coding helper whenever it needs it."),
       text("agents.opencode.directory", "Folder for its work", "Where new projects and changes should go. Leave empty to use the default.", { placeholder: "e.g. /home/you/projects" }),
+      text("agents.opencode.binary", "Where OpenCode is installed", "Only needed if OpenChat says it can't find OpenCode. Paste the full path to the opencode program.", { placeholder: "found automatically" }),
       toggle("delegation.confirmBeforeSend", "Ask me before starting a job", "OpenChat shows what it's about to ask for and waits for you to say go."),
     ),
   ];
@@ -588,9 +816,12 @@ async function agents() {
     await ctx.refreshOcStatus();
     const s = ctx.getState().oc;
     statusEl.className = `pill ${s.connected ? "ok" : "bad"}`;
-    statusEl.textContent = s.connected ? `connected${s.version ? ` v${s.version}` : ""}` : "not connected";
+    statusEl.textContent = s.connected ? `connected${s.version ? ` v${s.version}` : ""}` : s.starting ? "starting…" : "not connected";
     statusEl.title = s.error || "";
+    errEl.hidden = !!s.connected;
+    errEl.textContent = s.startError ? `${s.error} — auto-start: ${s.startError}` : s.error || "";
   };
+  const errEl = h("div", { class: "why", hidden: true });
   refresh();
   const cards = catalog.map((a) =>
     h(
@@ -608,13 +839,14 @@ async function agents() {
     section("Connected coding agents", "OpenChat sends coding work to these agents. OpenCode is supported today; the others are on the roadmap and will appear here when their adapters land.", ...cards),
     section(
       "OpenCode connection",
-      "OpenChat talks to OpenCode's HTTP server. Run `opencode serve --port 4096`, or turn on auto-start below.",
+      "OpenChat talks to OpenCode's HTTP server (`opencode serve`). The OpenCode terminal app does not open that port by itself, so keep auto-start on or run `opencode serve --port 4096` yourself.",
+      errEl,
       toggle("agents.opencode.enabled", "Enable OpenCode"),
       text("agents.opencode.baseUrl", "Server URL", "Where `opencode serve` listens.", { placeholder: "http://127.0.0.1:4096" }),
       text("agents.opencode.username", "Username", "Only if you set OPENCODE_SERVER_PASSWORD.", { placeholder: "opencode" }),
       text("agents.opencode.password", "Password", "Only if your OpenCode server is password-protected.", { type: "password" }),
-      toggle("agents.opencode.autoStart", "Start OpenCode automatically", "When OpenChat starts, run `opencode serve` if it isn't already running."),
-      text("agents.opencode.binary", "OpenCode command", "Command or full path used for auto-start.", { placeholder: "opencode" }),
+      toggle("agents.opencode.autoStart", "Start OpenCode automatically", "Run `opencode serve` in the background whenever OpenChat needs it and nothing answers."),
+      text("agents.opencode.binary", "OpenCode command", "Command or full path used for auto-start. OpenChat also looks in the usual install folders.", { placeholder: "opencode" }),
       row(
         "Connection",
         null,
@@ -705,7 +937,7 @@ async function live() {
       ? section(
           "Advanced",
           null,
-          row("Voice model", "Native-audio models sound most natural and handle interruptions best.", modelSel),
+          row("Voice model", "Automatic is recommended. If Gemini keeps dropping a call, OpenChat reconnects and moves to the next model by itself.", modelSel),
           text("live.language", "Spoken language", "A code like en-US or hi-IN. Leave empty for automatic.", { placeholder: "automatic" }),
         )
       : null,

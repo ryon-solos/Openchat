@@ -6,7 +6,13 @@
 import { EventEmitter } from "node:events";
 import { spawn } from "node:child_process";
 import os from "node:os";
+import fs from "node:fs";
+import path from "node:path";
 import { parseSSE } from "../sse.js";
+import { resolveOpencodeBinary } from "./find-opencode.js";
+import { dataDir } from "../paths.js";
+
+const START_TIMEOUT = Number(process.env.OPENCHAT_OPENCODE_START_TIMEOUT_MS || 60000);
 
 export class OpenCodeError extends Error {
   constructor(message, status, body) {
@@ -64,7 +70,13 @@ export class OpenCodeAdapter extends EventEmitter {
         signal: ctrl.signal,
       });
     } catch (err) {
-      const reason = ctrl.signal.reason instanceof Error ? ctrl.signal.reason.message : err.cause?.code || err.message;
+      const code = err.cause?.code;
+      const reason = ctrl.signal.reason instanceof Error ? ctrl.signal.reason.message : code || err.message;
+      if (code === "ECONNREFUSED")
+        throw new OpenCodeError(
+          `Nothing is answering at ${this.cfg().baseUrl}. OpenCode's server isn't running there (the OpenCode terminal app alone doesn't open this port; it needs "opencode serve").`,
+          0,
+        );
       throw new OpenCodeError(`Cannot reach OpenCode at ${this.cfg().baseUrl}: ${reason}`, 0);
     } finally {
       clearTimeout(timer);
@@ -81,7 +93,7 @@ export class OpenCodeAdapter extends EventEmitter {
     }
     if (!res.ok) {
       const msg = (data && (data.data?.message || data.message || data.error)) || res.statusText;
-      if (res.status === 401) throw new OpenCodeError("OpenCode rejected the credentials (401). Check the username/password in Settings → Coding agents.", 401, data);
+      if (res.status === 401) throw new OpenCodeError("OpenCode rejected the credentials (401). Check the username/password in Settings → Coding helper.", 401, data);
       throw new OpenCodeError(`OpenCode ${method} ${pathname} failed (${res.status}): ${typeof msg === "string" ? msg : JSON.stringify(msg)}`, res.status, data);
     }
     return data;
@@ -102,7 +114,14 @@ export class OpenCodeAdapter extends EventEmitter {
     } catch (err) {
       this.lastHealth = { connected: false, version: null, checkedAt: Date.now(), error: err.message };
     }
-    return { ...this.lastHealth, events: this.stream.connected, baseUrl: this.cfg().baseUrl };
+    return {
+      ...this.lastHealth,
+      events: this.stream.connected,
+      baseUrl: this.cfg().baseUrl,
+      autoStart: this.cfg().autoStart !== false,
+      starting: !!this.starting,
+      startError: this.lastStartError || null,
+    };
   }
 
   // ---------- catalog ----------
@@ -298,36 +317,111 @@ export class OpenCodeAdapter extends EventEmitter {
   }
 
   // ---------- starting a local server ----------
+  // Starts `opencode serve` when nothing answers at the configured URL. Note
+  // that the OpenCode terminal app (`opencode` without `serve`) does NOT listen
+  // on port 4096, so "OpenCode is open" does not mean its server is reachable.
   async startServer() {
+    if (this.starting) return this.starting;
+    this.starting = this.#startServer().finally(() => {
+      this.starting = null;
+    });
+    return this.starting;
+  }
+
+  // Called when a request finds nothing listening: starts the server if the
+  // user allows it, at most once every 30 s.
+  async ensureRunning() {
+    const c = this.cfg();
+    if (!c.enabled || c.autoStart === false) return false;
+    if (this.starting) return this.starting.then(() => true, () => false);
+    if (Date.now() - (this.lastStartAttempt || 0) < 30000) return false;
+    try {
+      await this.startServer();
+      return true;
+    } catch (err) {
+      this.lastStartError = err.message;
+      return false;
+    }
+  }
+
+  async #startServer() {
     const c = this.cfg();
     if ((await this.status()).connected) return { started: false, reason: "already running" };
-    const u = new URL(c.baseUrl);
-    const args = ["serve", `--port=${u.port || 4096}`, `--hostname=${u.hostname}`];
+    this.lastStartAttempt = Date.now();
+    let u;
+    try {
+      u = new URL(c.baseUrl);
+    } catch {
+      throw new OpenCodeError(`The OpenCode server URL "${c.baseUrl}" is not valid.`, 0);
+    }
+    if (!["127.0.0.1", "localhost", "::1", "[::1]"].includes(u.hostname))
+      throw new OpenCodeError(`OpenChat can only start OpenCode on this computer, but the server URL points to ${u.hostname}. Start it there yourself.`, 0);
+    const bin = resolveOpencodeBinary(c.binary);
+    const args = ["serve", "--port", String(u.port || 4096), "--hostname", u.hostname.replace(/^\[|\]$/g, "")];
     const env = { ...process.env };
     if (c.password) {
       env.OPENCODE_SERVER_PASSWORD = c.password;
       if (c.username) env.OPENCODE_SERVER_USERNAME = c.username;
     }
-    const child = spawn(c.binary || "opencode", args, {
-      cwd: c.directory || os.homedir(),
-      env,
-      detached: true,
-      stdio: "ignore",
-      shell: process.platform === "win32",
-    });
+    // Log to a file (not a pipe) so the server keeps running after OpenChat exits.
+    const logFile = path.join(dataDir(), "opencode-serve.log");
+    let logFd = "ignore";
+    try {
+      fs.mkdirSync(path.dirname(logFile), { recursive: true });
+      logFd = fs.openSync(logFile, "w");
+    } catch {}
+    const winScript = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
+    let child;
+    try {
+      child = spawn(winScript ? `"${bin}"` : bin, args, {
+        cwd: c.directory && fs.existsSync(c.directory) ? c.directory : os.homedir(),
+        env,
+        detached: true,
+        stdio: ["ignore", logFd, logFd],
+        shell: winScript,
+        windowsHide: true,
+      });
+    } finally {
+      if (typeof logFd === "number") fs.closeSync(logFd);
+    }
+    let exited = null;
     const spawnError = new Promise((resolve) => child.once("error", resolve));
+    child.once("exit", (code) => (exited = code ?? "signal"));
     child.unref();
     this.child = child;
-    const deadline = Date.now() + 20000;
+    const tail = () => {
+      try {
+        return fs.readFileSync(logFile, "utf8").trim().split(/\r?\n/).slice(-4).join(" | ").slice(0, 400);
+      } catch {
+        return "";
+      }
+    };
+    const deadline = Date.now() + START_TIMEOUT;
     while (Date.now() < deadline) {
       const err = await Promise.race([spawnError, new Promise((r) => setTimeout(() => r(null), 500))]);
-      if (err) throw new OpenCodeError(`Could not start "${c.binary} serve": ${err.message}. Is OpenCode installed and on PATH?`, 0);
+      if (err)
+        throw new OpenCodeError(
+          err.code === "ENOENT"
+            ? `OpenCode isn't installed, or OpenChat can't find it ("${bin}"). Install it from opencode.ai, or set its full path in Settings → Coding helper.`
+            : `Could not start OpenCode ("${bin}"): ${err.message}`,
+          0,
+        );
       if ((await this.status()).connected) {
         this.restartEvents();
-        return { started: true, pid: child.pid };
+        this.lastStartError = null;
+        return { started: true, pid: child.pid, binary: bin };
+      }
+      if (exited !== null) {
+        const log = tail();
+        throw new OpenCodeError(
+          /EADDRINUSE|address already in use|port.*in use/i.test(log)
+            ? `Something else is already using port ${u.port || 4096}, but it isn't answering like OpenCode. Close it, or change the server URL in Settings → Coding helper.`
+            : `OpenCode started and then stopped (exit ${exited}).${log ? ` It said: ${log}` : ""}`,
+          0,
+        );
       }
     }
-    throw new OpenCodeError(`Started "${c.binary} serve" but ${c.baseUrl} did not answer within 20s.`, 0);
+    throw new OpenCodeError(`Started OpenCode ("${bin}") but ${c.baseUrl} did not answer within ${Math.round(START_TIMEOUT / 1000)} s.${tail() ? ` Its log: ${tail()}` : ""}`, 0);
   }
 }
 

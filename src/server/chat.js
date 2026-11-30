@@ -13,8 +13,8 @@ const MAX_FETCH_ROUNDS = 3;
 const MAX_CONTEXT_MESSAGES = 120;
 
 export class ChatService {
-  constructor({ store, bus, registry, catalog, tasks, memory, getSettings }) {
-    Object.assign(this, { store, bus, registry, catalog, tasks, memory, getSettings });
+  constructor({ store, bus, registry, catalog, tasks, memory, projects, getSettings }) {
+    Object.assign(this, { store, bus, registry, catalog, tasks, memory, projects, getSettings });
     this.temp = new Map(); // temporary chats live only in memory
     this.active = new Map(); // conversationId -> AbortController
     this.locks = new Map(); // conversationId -> promise chain
@@ -23,9 +23,10 @@ export class ChatService {
   }
 
   // ---------- conversations ----------
-  newConversation({ title = "New chat", temporary = false, source = "user", personalize = true } = {}) {
+  newConversation({ title = "New chat", temporary = false, source = "user", personalize = true, projectId = null } = {}) {
     return {
       id: newId("conv"),
+      projectId: projectId || null,
       title,
       createdAt: Date.now(),
       updatedAt: Date.now(),
@@ -53,6 +54,7 @@ export class ChatService {
       await this.store.saveConversation(conv);
     }
     this.bus.publish("conversation.updated", summarize(conv));
+    if (conv.projectId && !conv.temporary) this.projects?.touch(conv.projectId).catch(() => {});
     return conv;
   }
 
@@ -126,26 +128,51 @@ export class ChatService {
     return out.slice(-MAX_CONTEXT_MESSAGES);
   }
 
-  async #promptContext(excludeId, personalize = true) {
+  // Everything a prompt needs to know about the user, their other chats and
+  // (for chats inside a project) the project.
+  async #promptContext(conv, personalize = true) {
     const settings = this.getSettings();
-    const [memories, recent] = await Promise.all([
-      personalize && settings.memory.enabled ? this.memory.list() : [],
+    const excludeId = conv?.id;
+    const project = conv?.projectId && this.projects ? await this.projects.get(conv.projectId) : null;
+    const projectOnly = project?.memoryMode === "project";
+    const [memories, recent, projects] = await Promise.all([
+      personalize && settings.memory.enabled && !projectOnly ? this.memory.list() : [],
       personalize && settings.memory.referenceChatHistory ? this.store.listConversations() : [],
+      this.projects ? this.projects.list() : [],
     ]);
+    // Chats in a project with project-only memory stay inside that project.
+    const isolated = new Set(projects.filter((p) => p.memoryMode === "project").map((p) => p.id));
+    const usable = recent.filter((c) => c.id !== excludeId && !c.archived && c.messageCount > 0);
+    let recentChats = projectOnly ? [] : usable.filter((c) => !c.projectId || (!isolated.has(c.projectId) && c.projectId !== project?.id));
+    recentChats = recentChats.slice(0, settings.memory.historyDepth);
+    let projectCtx = null;
+    if (project) {
+      projectCtx = {
+        name: project.name,
+        description: project.description,
+        instructions: project.instructions,
+        directory: project.directory,
+        memoryMode: project.memoryMode,
+        files: await this.projects.fileContext(project),
+        chats: recent.filter((c) => c.projectId === project.id && c.id !== excludeId && c.messageCount > 0).slice(0, 30),
+      };
+    }
     const oc = this.registry.opencode;
     const health = oc.lastHealth.checkedAt > Date.now() - 15000 ? oc.lastHealth : await oc.status();
     return {
       settings,
       memories,
-      recentChats: recent.filter((c) => c.id !== excludeId && !c.archived && c.messageCount > 0).slice(0, settings.memory.historyDepth),
-      opencode: { ...health, baseUrl: settings.agents.opencode.baseUrl, directory: settings.agents.opencode.directory },
+      recentChats,
+      project: projectCtx,
+      projects: projects.map((p) => ({ id: p.id, name: p.name, description: p.description, chats: recent.filter((c) => c.projectId === p.id).length })),
+      opencode: { ...health, baseUrl: settings.agents.opencode.baseUrl, directory: project?.directory || settings.agents.opencode.directory },
       tasks: this.tasks.list({ limit: 8 }),
     };
   }
 
   async systemPrompt(conv) {
     const personalize = conv.personalize !== false;
-    const ctx = await this.#promptContext(conv.id, personalize);
+    const ctx = await this.#promptContext(conv, personalize);
     return buildSystemPrompt({ ...ctx, temporary: conv.temporary, personalize });
   }
 
@@ -246,7 +273,10 @@ export class ChatService {
   async send(body, out, signal) {
     const settings = this.getSettings();
     let conv = await this.getConv(body.conversationId);
-    if (!conv) conv = this.newConversation({ temporary: body.temporary || !settings.data.saveHistory, personalize: body.personalize });
+    if (!conv) {
+      const projectId = body.projectId && (await this.projects?.get(body.projectId)) ? body.projectId : null;
+      conv = this.newConversation({ temporary: !projectId && (body.temporary || !settings.data.saveHistory), personalize: body.personalize, projectId });
+    }
 
     return this.#withLock(conv.id, async () => {
       conv = (await this.getConv(conv.id)) || conv;
@@ -405,11 +435,13 @@ export class ChatService {
         const context = settings.delegation.includeContext
           ? truncate(transcript(conv.messages.filter((m) => m.role !== "agent").slice(-settings.delegation.maxContextMessages)), 6000)
           : "";
+        const proj = conv.projectId ? await this.projects?.get(conv.projectId) : null;
         const task = await this.tasks.create({
           conversationId: conv.id,
+          project: proj ? { id: proj.id, name: proj.name } : undefined,
           title: action.title,
           prompt: action.prompt,
-          directory: action.directory,
+          directory: action.directory || proj?.directory || undefined,
           followUpOf: action.task_id && this.tasks.tasks.has(action.task_id) ? action.task_id : undefined,
           context,
           source: "chat",
@@ -481,6 +513,27 @@ export class ChatService {
     }
   }
 
+  // ---------- searching past chats (UI search, MCP, live voice) ----------
+  async searchChats(q, { projectId, includeArchived = false, limit = 50 } = {}) {
+    q = String(q || "").toLowerCase().trim();
+    let items = [...[...this.temp.values()].map(summarize), ...(await this.store.listConversations())];
+    if (!includeArchived) items = items.filter((c) => !c.archived);
+    if (projectId) items = items.filter((c) => c.projectId === projectId);
+    if (!q) return items.slice(0, limit);
+    const hits = [];
+    for (const c of items) {
+      if (hits.length >= limit) break;
+      if ((c.title || "").toLowerCase().includes(q) || (c.summary || "").toLowerCase().includes(q)) {
+        hits.push(c);
+        continue;
+      }
+      const full = await this.getConv(c.id);
+      const m = full?.messages.find((x) => (x.content || "").toLowerCase().includes(q));
+      if (m) hits.push({ ...c, snippet: snippetAround(m.content, q) });
+    }
+    return hits;
+  }
+
   // ---------- task results flowing back into chat ----------
   async onTaskFinished(task) {
     if (!task.conversationId) return;
@@ -514,15 +567,17 @@ export class ChatService {
   }
 
   // "/opencode <prompt>": send the text to OpenCode verbatim and record it in the chat.
-  async directTask({ conversationId, prompt, temporary }) {
+  async directTask({ conversationId, prompt, temporary, projectId }) {
     const settings = this.getSettings();
     let conv = await this.getConv(conversationId);
     if (!conv) {
-      conv = this.newConversation({ title: heuristicTitle(prompt), temporary: temporary || !settings.data.saveHistory });
+      const pid = projectId && (await this.projects?.get(projectId)) ? projectId : null;
+      conv = this.newConversation({ title: heuristicTitle(prompt), temporary: !pid && (temporary || !settings.data.saveHistory), projectId: pid });
     }
     return this.#withLock(conv.id, async () => {
       conv = (await this.getConv(conv.id)) || conv;
-      const task = await this.tasks.create({ conversationId: conv.id, prompt, title: heuristicTitle(prompt), confirm: false, source: "direct" });
+      const proj = conv.projectId ? await this.projects?.get(conv.projectId) : null;
+      const task = await this.tasks.create({ conversationId: conv.id, prompt, title: heuristicTitle(prompt), directory: proj?.directory || undefined, project: proj ? { id: proj.id, name: proj.name } : undefined, confirm: false, source: "direct" });
       conv.messages.push({ id: newId("msg"), role: "user", content: prompt, direct: true, tasks: [task.id], createdAt: Date.now() });
       await this.saveConv(conv);
       return { task: this.tasks.get(task.id), conversation: summarize(conv) };
@@ -599,6 +654,12 @@ export class ChatService {
   }
 }
 
+export function snippetAround(text, q) {
+  const i = text.toLowerCase().indexOf(q);
+  const start = Math.max(0, i - 40);
+  return (start ? "…" : "") + text.slice(start, i + q.length + 60).replace(/\s+/g, " ") + "…";
+}
+
 export function summarize(conv) {
   return {
     id: conv.id,
@@ -609,6 +670,7 @@ export function summarize(conv) {
     archived: !!conv.archived,
     temporary: !!conv.temporary,
     source: conv.source || "user",
+    projectId: conv.projectId || null,
     messageCount: conv.messages.length,
   };
 }

@@ -109,6 +109,7 @@ export class Store {
         pinned: !!conv.pinned,
         archived: !!conv.archived,
         source: conv.source || "user",
+        projectId: conv.projectId || undefined,
         messageCount: conv.messages.length,
         summary: conv.summary || undefined,
       };

@@ -7,7 +7,7 @@
 // things up and showing cards in the chat. Barge-in is native to Gemini Live:
 // when the user talks over the model the server sends `interrupted`, and the
 // browser drops its queued audio.
-import { buildLivePrompt, truncate } from "./prompt.js";
+import { truncate, extractActions } from "./prompt.js";
 
 const WS_BASE = () => process.env.OPENCHAT_GEMINI_WS || "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 const REST_BASE = () => process.env.OPENCHAT_GEMINI_REST || "https://generativelanguage.googleapis.com/v1beta";
@@ -63,6 +63,23 @@ export const LIVE_TOOLS = [
           required: ["resource"],
         },
       },
+      { name: "my_projects", description: "List the user's projects in OpenChat, with their recent chats." },
+      {
+        name: "search_chats",
+        description: "Search the user's past OpenChat chats by words or topic. Returns titles, short summaries and matching snippets.",
+        parameters: { type: "OBJECT", properties: { query: S("Words to look for; leave empty for the most recent chats"), project: S("Optional project name to search inside") } },
+      },
+      {
+        name: "read_chat",
+        description: "Read one past chat (its summary and latest messages), by the id from search_chats or my_projects.",
+        parameters: { type: "OBJECT", properties: { chat_id: S("The chat id") }, required: ["chat_id"] },
+      },
+      {
+        name: "ask_chat_assistant",
+        description:
+          "Ask the user's main chat assistant (the same one as in normal text chat, with their memories and chats) a question that needs a careful or long answer. You get its full answer back; summarise it out loud in a few sentences.",
+        parameters: { type: "OBJECT", properties: { question: S("The full question, with all the details the user gave") }, required: ["question"] },
+      },
       {
         name: "show_in_chat",
         description: "Show a card in the OpenChat window. Only when the user asks to see something (details, progress, what changed, their memories).",
@@ -97,15 +114,29 @@ export async function listLiveModels(apiKey) {
   return models;
 }
 
-// Prefer native-audio models (most natural voice, best barge-in), newest first.
-export function pickLiveModel(models) {
-  if (!models.length) return FALLBACK_LIVE_MODEL;
+// Best-first list of live models to try. Newest generation first (3.x "live"
+// models), then dated native-audio snapshots, newest first. Floating "-latest"
+// aliases and the 12-2025 snapshot go last: both have been reported to drop
+// calls with "CONTENT_TYPE_AUDIO is not supported" mid-conversation, mostly
+// around function calls.
+export function rankLiveModels(models) {
   const score = (id) => {
+    const v = /gemini-(\d+)(?:\.(\d+))?/.exec(id);
+    const gen = v ? Number(v[1]) * 10 + Number(v[2] || 0) : 0;
     const d = /(\d{2})-(\d{4})/.exec(id);
     const date = d ? Number(d[2]) * 12 + Number(d[1]) : 0;
-    return (id.includes("native-audio") ? 1e6 : 0) + date;
+    let sc = gen * 1e5 + date;
+    if (/native-audio|flash-live|live-preview/.test(id)) sc += 1e7;
+    if (/latest/.test(id)) sc -= 2e7;
+    if (/12-2025/.test(id)) sc -= 1e6;
+    if (/exp|tts|image|thinking-dialog/.test(id)) sc -= 3e7;
+    return sc;
   };
-  return [...models].sort((a, b) => score(b.id) - score(a.id))[0].id;
+  return [...models].sort((a, b) => score(b.id) - score(a.id)).map((m) => m.id);
+}
+
+export function pickLiveModel(models) {
+  return models.length ? rankLiveModels(models)[0] : FALLBACK_LIVE_MODEL;
 }
 
 export class LiveService {
@@ -151,17 +182,38 @@ class LiveSession {
       this.ws.close(1000, "no key");
       return;
     }
-    let model = s.model;
-    if (!model) {
-      try {
-        model = pickLiveModel(await listLiveModels(s.apiKey));
-      } catch (err) {
-        if (err.status === 400) throw err;
-        model = FALLBACK_LIVE_MODEL;
-      }
+    let candidates = [];
+    try {
+      candidates = rankLiveModels(await listLiveModels(s.apiKey));
+    } catch (err) {
+      if (err.status === 400) throw err;
     }
+    if (!candidates.length) candidates = [FALLBACK_LIVE_MODEL];
+    // The user's pick goes first; the ranked list is the fallback if Gemini keeps dropping it.
+    this.candidates = s.model ? [s.model, ...candidates.filter((m) => m !== s.model)] : candidates;
+    this.modelIndex = 0;
+    this.failures = 0;
+    this.history = []; // [{ who, text }] of this call, to restore context after a reconnect
+    this.ws.on("message", (m) => this.#onClient(m));
+    this.ws.on("close", () => this.end());
+    this.bus.on("event", this.onBus);
+    await this.#connect();
+  }
+
+  async #connect(resumed = false) {
+    const s = this.getSettings().live;
+    const model = this.candidates[this.modelIndex] || FALLBACK_LIVE_MODEL;
     this.model = model;
-    const system = await this.chat.livePrompt();
+    this.ready = false;
+    let system = await this.chat.livePrompt();
+    if (resumed && this.history.length) {
+      system +=
+        "\n\n## This call so far\nThe connection dropped for a moment and has been restored. Carry on naturally from here; don't greet the user again or mention the reconnect unless they ask.\n" +
+        this.history
+          .slice(-16)
+          .map((h) => `${h.who === "you" ? "User" : "You"}: ${truncate(h.text, 400)}`)
+          .join("\n");
+    }
     const setup = {
       setup: {
         model: `models/${model}`,
@@ -179,24 +231,46 @@ class LiveSession {
         contextWindowCompression: { slidingWindow: {} },
       },
     };
-    this.send({ type: "connecting", model });
+    this.send({ type: resumed ? "reconnecting" : "connecting", model });
     const up = new WebSocket(`${WS_BASE()}?key=${encodeURIComponent(s.apiKey)}`);
     up.binaryType = "arraybuffer";
     this.up = up;
     up.addEventListener("open", () => up.send(JSON.stringify(setup)));
-    up.addEventListener("message", (ev) => this.#onUpstream(ev.data).catch((err) => this.send({ type: "error", message: err.message })));
+    up.addEventListener("message", (ev) => {
+      if (this.up === up) this.#onUpstream(ev.data).catch((err) => this.send({ type: "error", message: err.message }));
+    });
     up.addEventListener("close", (ev) => {
-      const why = ev.reason || (ev.code === 1006 ? "the connection to Gemini dropped" : `code ${ev.code}`);
-      this.send({ type: "closed", reason: friendlyClose(ev.code, why) });
-      this.ws.close(1000, "upstream closed");
+      if (this.up !== up || this.ending) return;
+      this.#onUpstreamClose(ev.code, ev.reason || "");
     });
     up.addEventListener("error", () => {});
-    this.ws.on("message", (m) => this.#onClient(m));
-    this.ws.on("close", () => this.end());
-    this.bus.on("event", this.onBus);
+  }
+
+  // Gemini sometimes drops a call mid-conversation (close 1007/1011, often
+  // right after a function call). Reconnect with the conversation so far,
+  // moving to the next model if the same one keeps failing.
+  #onUpstreamClose(code, reason) {
+    const wasReady = this.ready || this.everReady;
+    this.ready = false;
+    const notFound = /not found|not supported in the live api|unsupported model|is not supported for generateContent/i.test(reason) && !this.everReady;
+    const auth = /API key not valid|invalid api key|PERMISSION_DENIED/i.test(reason);
+    const quota = /quota|RESOURCE_EXHAUSTED/i.test(reason);
+    const retryable = !auth && !quota && code !== 1000 && this.failures < 4 && this.ws.open;
+    if (retryable) {
+      this.failures++;
+      if (notFound || !wasReady || this.failures >= 2) this.modelIndex++;
+      if (this.modelIndex < this.candidates.length) {
+        setTimeout(() => this.#connect(wasReady).catch((err) => this.send({ type: "closed", reason: err.message })), 400);
+        return;
+      }
+    }
+    const why = reason || (code === 1006 ? "the connection to Gemini dropped" : `code ${code}`);
+    this.send({ type: "closed", reason: friendlyClose(code, why, this.everReady) });
+    this.ws.close(1000, "upstream closed");
   }
 
   end() {
+    this.ending = true;
     this.bus.off("event", this.onBus);
     this.#persist().catch(() => {});
     try {
@@ -220,7 +294,10 @@ class LiveSession {
     else if (msg.type === "audio_end") this.#upSend({ realtimeInput: { audioStreamEnd: true } });
     else if (msg.type === "text" && msg.text) {
       this.userText += (this.userText ? " " : "") + msg.text;
-      this.#upSend({ clientContent: { turns: [{ role: "user", parts: [{ text: String(msg.text) }] }], turnComplete: true } });
+      this.history.push({ who: "you", text: String(msg.text) });
+      // Mid-call text goes in realtimeInput: newer live models only accept
+      // clientContent for seeding history, and reject it later in the call.
+      this.#upSend({ realtimeInput: { text: String(msg.text) } });
     }
   }
 
@@ -234,7 +311,12 @@ class LiveSession {
     }
     if (msg.setupComplete) {
       this.ready = true;
+      this.everReady = true;
       this.send({ type: "ready", model: this.model });
+      // A healthy minute resets the failure budget.
+      clearTimeout(this.healthyTimer);
+      this.healthyTimer = setTimeout(() => (this.failures = 0), 60000);
+      this.healthyTimer.unref?.();
     }
     const sc = msg.serverContent;
     if (sc) {
@@ -243,6 +325,10 @@ class LiveSession {
         if (this.botText && this.turnDone) await this.#persist();
         this.turnDone = false;
         this.userText += sc.inputTranscription.text;
+        const last = this.history[this.history.length - 1];
+        if (last?.who === "you" && !this.turnDoneSinceYou) last.text += sc.inputTranscription.text;
+        else this.history.push({ who: "you", text: sc.inputTranscription.text });
+        this.turnDoneSinceYou = false;
         this.send({ type: "you", text: sc.inputTranscription.text });
       }
       for (const part of sc.modelTurn?.parts || []) {
@@ -258,6 +344,8 @@ class LiveSession {
       }
       if (sc.turnComplete) {
         this.turnDone = true;
+        if (this.botText.trim()) this.history.push({ who: "bot", text: this.botText.trim() });
+        this.turnDoneSinceYou = true;
         this.send({ type: "turn_complete" });
         await this.#persist();
       }
@@ -275,8 +363,10 @@ class LiveSession {
           response = { error: err.message };
         }
         this.send({ type: "tool", name: call.name, state: "done", ok: !response.error });
-        functionResponses.push({ id: call.id, name: call.name, response });
+        functionResponses.push({ id: call.id, name: call.name, response: compactResponse(response) });
       }
+      const notes = this.#takeNotes();
+      if (notes && functionResponses[0]) functionResponses[0].response = { ...functionResponses[0].response, context_updates: notes };
       this.#upSend({ toolResponse: { functionResponses } });
     }
     if (msg.goAway) this.send({ type: "notice", text: "The voice session will end soon. Start a new one to keep talking." });
@@ -375,6 +465,43 @@ class LiveSession {
       }
       case "look_up":
         return { result: await this.chat.runFetch({ resource: args.resource, session_id: args.session_id, path: args.path, query: args.query }) };
+      case "my_projects": {
+        const projects = (await this.chat.projects?.list()) || [];
+        if (!projects.length) return { projects: [], note: "The user has no projects in OpenChat yet. They can make one from the sidebar (New project)." };
+        const chats = await this.chat.searchChats("", { limit: 500 });
+        return {
+          projects: projects.map((p) => ({
+            name: p.name,
+            about: p.description || undefined,
+            files: (p.files || []).map((f) => f.name),
+            chats: chats.filter((c) => c.projectId === p.id).slice(0, 6).map((c) => ({ chat_id: c.id, title: c.title, summary: c.summary ? truncate(c.summary, 200) : undefined })),
+          })),
+        };
+      }
+      case "search_chats": {
+        let projectId;
+        if (args.project) {
+          const want = String(args.project).toLowerCase();
+          projectId = ((await this.chat.projects?.list()) || []).find((p) => p.name.toLowerCase().includes(want))?.id;
+        }
+        const hits = await this.chat.searchChats(args.query || "", { projectId, limit: 8 });
+        return { chats: hits.map((c) => ({ chat_id: c.id, title: c.title, date: new Date(c.updatedAt).toISOString().slice(0, 10), summary: c.summary ? truncate(c.summary, 240) : undefined, match: c.snippet })) };
+      }
+      case "read_chat": {
+        const conv = await this.chat.getConv(args.chat_id);
+        if (!conv) return { error: "No chat with that id." };
+        const msgs = conv.messages.filter((m) => m.content).slice(-12).map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${truncate(m.content, 500)}`);
+        return { title: conv.title, summary: conv.summary || undefined, latest_messages: msgs.join("\n") };
+      }
+      case "ask_chat_assistant": {
+        const system = await this.chat.systemPrompt({ id: null, personalize: true, temporary: true, messages: [] });
+        const answer = await this.chat.utilityComplete({
+          system: system + "\n\nYour answer will be read aloud by a voice assistant: write plain prose, no tables or code unless essential.",
+          prompt: String(args.question || ""),
+        });
+        if (!answer?.trim()) return { error: "The chat assistant isn't available right now (no chat model is connected). Answer yourself as best you can." };
+        return { answer: truncate(extractActions(answer).text.trim(), 5000) };
+      }
       case "show_in_chat": {
         const widget = await this.chat.resolveWidget({ widget: args.what, task_id: args.job_id });
         await this.#ensureConv();
@@ -407,14 +534,37 @@ class LiveSession {
     }
   }
 
+  // Silent context (e.g. a memory saved in another chat) must not make the
+  // model speak, and newer live models refuse clientContent mid-call. So it
+  // waits and rides along with the next function result or spoken note.
   #note(text, respond) {
-    this.#upSend({ clientContent: { turns: [{ role: "user", parts: [{ text: `[OpenChat system note, not said by the user] ${text}` }] }], turnComplete: respond } });
+    const line = `[OpenChat system note, not said by the user] ${text}`;
+    if (!respond) {
+      (this.pendingNotes ||= []).push(line);
+      this.pendingNotes = this.pendingNotes.slice(-10);
+      return;
+    }
+    const queued = (this.pendingNotes || []).splice(0);
+    this.#upSend({ realtimeInput: { text: [...queued, line].join("\n") } });
+  }
+
+  #takeNotes() {
+    const queued = (this.pendingNotes || []).splice(0);
+    return queued.length ? queued.join("\n") : undefined;
   }
 }
 
-function friendlyClose(code, reason) {
+function friendlyClose(code, reason, wasConnected) {
   if (/API key not valid|invalid api key|PERMISSION_DENIED/i.test(reason)) return "Google rejected the Gemini key. Check it in Settings → Live voice.";
-  if (/not found|is not supported/i.test(reason)) return `This Gemini model can't do live voice (${reason}). Pick another in Settings → Live voice.`;
-  if (/quota|RESOURCE_EXHAUSTED/i.test(reason)) return "Your Gemini quota is used up for now.";
-  return `Voice session ended: ${reason}`;
+  if (/quota|RESOURCE_EXHAUSTED/i.test(reason)) return "Your Gemini quota is used up for now. Try again later, or check your plan in Google AI Studio.";
+  if (!wasConnected && /not found|is not supported/i.test(reason)) return `None of the Gemini voice models worked with your key (${reason}). Pick another in Settings → Live voice.`;
+  return `The voice call ended: Gemini closed the connection (${reason}). Start it again to keep talking.`;
+}
+
+// Live tool results go straight into the audio model's context: keep them small.
+function compactResponse(response) {
+  const json = JSON.stringify(response ?? {});
+  if (json.length <= 6000) return response;
+  if (typeof response?.result === "string") return { ...response, result: truncate(response.result, 5500) };
+  return { result: truncate(json, 5500), note: "Shortened; ask for something more specific if you need more." };
 }

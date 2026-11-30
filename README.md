@@ -44,13 +44,33 @@ chat when you ask. An animated visualiser reacts to your voice and to OpenChat's
 
 - Uses Google's Gemini Live API with your own free key (Settings → Live voice). The key
   stays on your computer: the browser talks to OpenChat, and OpenChat talks to Gemini.
-- Picks the best live-capable model automatically (native-audio models preferred).
+- Picks the best live-capable model automatically. If Gemini drops a call (it sometimes
+  closes with "CONTENT_TYPE_AUDIO is not supported" right after a function call), OpenChat
+  reconnects with the conversation so far, and moves to the next model if it keeps happening.
+- Works like the normal chat: same memories, it can look through your projects and past
+  chats, and it can hand a long or hard question to your main chat model and read you the answer.
 - Every call is saved as a chat with a transcript, and feeds the shared memory.
+
+### Projects
+Group chats into projects, like ChatGPT Projects. Each project has its own home page with:
+
+- **Instructions** that every chat in the project follows
+- **Files** (text, notes, code) that its chats can read and quote
+- **Chats**: start a new one from the project page, or move existing chats in and out
+- **Memory**: *Default* (uses your saved memories and other chats) or *Project-only*
+  (the project sees only its own chats, and nothing leaks out)
+- **Project folder**: coding-helper jobs started from the project run there
+
+OpenCode can read projects through the `openchat_list_projects` and `openchat_get_project` MCP tools.
 
 ### Memory that follows you across chats
 Saved memories go into every chat and every voice call. OpenChat also writes a short note
 about each conversation, so in a new chat it knows what you discussed elsewhere. Memories
 saved during a voice call show up in text chats right away, and the other way round.
+
+**Import memories** from ChatGPT, Claude, Gemini or a notes file (Settings → Memory →
+Import): paste a list or open a file, untick anything you don't want, and import.
+Duplicates are skipped. You can export your memories as a file too.
 
 ### Use OpenCode's models directly
 OpenCode already holds your provider credentials (Anthropic, OpenAI, OpenRouter, Copilot,
@@ -62,6 +82,12 @@ session that:
 - is created with every tool **denied** at the session level (and `tools: {"*": false}` per
   prompt), so chat can never touch files
 - uses a hidden, tool-less `openchat` agent when you install it (one click in Settings)
+
+OpenChat needs OpenCode's **server** (`opencode serve`, port 4096). The OpenCode terminal
+app doesn't open that port by itself, so OpenChat starts `opencode serve` in the background
+whenever it needs it and nothing answers (Settings → Coding helper → Start it automatically,
+on by default). It finds the `opencode` program even when your login PATH doesn't include it,
+and the server's output goes to `~/.openchat/opencode-serve.log`.
 
 If OpenCode isn't running, or you want a model it doesn't have, add your own key for
 OpenAI, Anthropic, OpenRouter, Gemini, Groq, DeepSeek, Mistral, xAI, Ollama, LM Studio, or
@@ -89,6 +115,7 @@ any OpenAI-compatible endpoint.
 | `openchat_report_task_result` | Report the outcome of a task OpenChat sent |
 | `openchat_get_task` / `openchat_list_tasks` | Read delegated tasks, their prompts and the chat context |
 | `openchat_read_conversation` / `openchat_list_conversations` | Read the user's chats |
+| `openchat_list_projects` / `openchat_get_project` | Read projects: instructions, files, chats, folder |
 | `openchat_send_message` | Post a message into OpenChat (optionally get a reply) |
 | `openchat_ask_user` / `openchat_get_answer` | Ask the user a question and wait for the answer |
 | `openchat_get_user_context` | Name, occupation, custom instructions, style, memories |
@@ -107,9 +134,10 @@ In simple mode only the everyday sections show; "Show advanced settings" reveals
 - **General:** send with Enter, auto-scroll, desktop notifications, sound, read-aloud voice and rate, dictation language
 - **Appearance:** 37 OpenCode themes (default OC-2), dark/light/system, font size, density, chat width, code wrap, timestamps, reasoning, token usage and cost
 - **Personalization:** what to call you, occupation, about you, custom instructions, base style (default, concise, candid, friendly, professional, nerdy, Socratic), warmth, enthusiasm, headers and lists, emoji, response length, response language
-- **Memory:** reference saved memories, let OpenChat save memories, reference chat history (and how much), view/edit/delete memories
+- **Search settings:** type in the box at the top of Settings (or press Ctrl/⌘+F there) to find any setting
+- **Memory:** reference saved memories, let OpenChat save memories, reference chat history (and how much), view/edit/delete memories, import and export
 - **Models & API keys:** default model, title model, max tokens, temperature, auto-title, extra system prompt, API providers with model discovery
-- **Coding agents:** connected agents (OpenCode now; Claude Code, Codex CLI, Gemini CLI and Aider listed for upcoming adapters), server URL and password, auto-start, project folder, agent and model for tasks, chat agent installer
+- **Coding helper:** connected agents (OpenCode now; Claude Code, Codex CLI, Gemini CLI and Aider listed for upcoming adapters), server URL and password, auto-start, project folder, agent and model for tasks, chat agent installer
 - **Delegation:** review prompts before sending, include chat context, summarize results, notifications, auto-approve permissions (off by default)
 - **MCP & integrations:** config snippet, per-capability permissions for OpenCode
 - **Data controls:** save history on/off, temporary chats, export/import, archived chats, archive all, delete all, reset

@@ -11,10 +11,12 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn, execFileSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { ROOT, appUrl, dataDir } from "./server/paths.js";
 import { CHAT_AGENT_CONFIG, CHAT_AGENT_NAME } from "./server/providers/opencode.js";
 import { normalizeSettings, applySettingsPatch } from "./server/settings.js";
+import { findOpencode } from "./server/agents/find-opencode.js";
+export { findOpencode };
 
 const BIN = path.join(ROOT, "bin", "openchat.js");
 
@@ -57,26 +59,6 @@ export function parseJsonc(text) {
     } else out += c;
   }
   return JSON.parse(out.replace(/,(\s*[}\]])/g, "$1") || "{}");
-}
-
-export function findOpencode() {
-  const cmd = process.platform === "win32" ? "where" : "which";
-  try {
-    const p = execFileSync(cmd, ["opencode"], { stdio: ["ignore", "pipe", "ignore"] }).toString().split(/\r?\n/)[0].trim();
-    if (p) return p;
-  } catch {}
-  const home = os.homedir();
-  const candidates = [
-    path.join(home, ".opencode", "bin", "opencode"),
-    path.join(home, ".local", "bin", "opencode"),
-    path.join(home, ".bun", "bin", "opencode"),
-    path.join(home, ".npm-global", "bin", "opencode"),
-    "/opt/homebrew/bin/opencode",
-    "/usr/local/bin/opencode",
-    "/usr/bin/opencode",
-    path.join(process.env.APPDATA || "", "npm", "opencode.cmd"),
-  ];
-  return candidates.find((c) => c && fs.existsSync(c)) || null;
 }
 
 export function mergeOpencodeConfig(cfg, { undo = false } = {}) {
@@ -223,8 +205,10 @@ export async function runSetup({ undo = false, dryRun = false, loginItem = true,
   // 4. auto-start OpenCode's server from OpenChat
   if (!undo) {
     try {
-      if (!dryRun) await patchSettings({ agents: { opencode: { enabled: true, autoStart: !!opencode, ...(opencode ? { binary: opencode } : {}) } } });
-      step("OpenCode starts automatically with OpenChat", opencode ? "ok" : "skip", opencode ? "" : "skipped until OpenCode is installed");
+      // Auto-start stays on even if OpenCode isn't found now: OpenChat looks for it
+      // again each time, so installing OpenCode later just works.
+      if (!dryRun) await patchSettings({ agents: { opencode: { enabled: true, autoStart: true, ...(opencode ? { binary: opencode } : {}) } } });
+      step("OpenCode starts automatically with OpenChat", opencode ? "ok" : "warn", opencode ? "" : "on, but OpenCode isn't installed yet: it will start once it is");
     } catch (err) {
       step("OpenChat settings", "fail", err.message);
     }
