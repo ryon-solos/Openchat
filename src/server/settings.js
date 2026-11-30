@@ -27,12 +27,13 @@ export const API_PRESETS = {
   freellmapi: {
     kind: "openai",
     name: "FreeLLMAPI",
-    baseUrl: "http://localhost:3001/v1",
+    baseUrl: "http://127.0.0.1:3001/v1",
+    ports: [3001, 31415], // Docker / from source use 3001; the desktop app uses 31415
     models: ["auto", "auto:fast", "auto:smart"],
     recommended: true,
     local: true,
     keyHint: "Your unified key from FreeLLMAPI's Keys page (starts with freellmapi-)",
-    about: "Free. Pools the free tiers of dozens of providers behind one key and picks a working model for you. Runs on your computer: install it from github.com/tashfeenahmed/freellmapi.",
+    about: "Free. Pools the free tiers of dozens of providers behind one key and picks a working model for you. Runs on your computer (desktop app or Docker): install it from github.com/tashfeenahmed/freellmapi, add a few free provider keys in its dashboard, then paste its unified key here.",
     keyUrl: "https://github.com/tashfeenahmed/freellmapi",
   },
   openrouter: {
@@ -56,6 +57,7 @@ export const API_PRESETS = {
     kind: "openai",
     name: "TokenRouter",
     baseUrl: "http://127.0.0.1:7050/v1",
+    ports: [7050],
     models: [],
     local: true,
     keyHint: "An incoming token created in TokenRouter's admin page",
@@ -77,8 +79,8 @@ export const API_PRESETS = {
   groq: { kind: "openai", name: "Groq", baseUrl: "https://api.groq.com/openai/v1", models: ["llama-3.3-70b-versatile"], keyUrl: "https://console.groq.com/keys" },
   mistral: { kind: "openai", name: "Mistral", baseUrl: "https://api.mistral.ai/v1", models: ["mistral-large-latest", "mistral-small-latest"], keyUrl: "https://console.mistral.ai/api-keys" },
   xai: { kind: "openai", name: "xAI (Grok)", baseUrl: "https://api.x.ai/v1", models: ["grok-4"], keyUrl: "https://console.x.ai" },
-  ollama: { kind: "openai", name: "Ollama (local)", baseUrl: "http://127.0.0.1:11434/v1", models: [], local: true },
-  lmstudio: { kind: "openai", name: "LM Studio (local)", baseUrl: "http://127.0.0.1:1234/v1", models: [], local: true },
+  ollama: { kind: "openai", name: "Ollama (local)", baseUrl: "http://127.0.0.1:11434/v1", ports: [11434], models: [], local: true },
+  lmstudio: { kind: "openai", name: "LM Studio (local)", baseUrl: "http://127.0.0.1:1234/v1", ports: [1234], models: [], local: true },
   local: { kind: "openai", name: "Local model server", baseUrl: "http://127.0.0.1:8080/v1", models: [], local: true },
   custom: { kind: "openai", name: "Custom (OpenAI-compatible)", baseUrl: "", models: [] },
 };
@@ -231,12 +233,18 @@ export function normalizeConnection(c) {
     preset,
     kind,
     name: String(c.name || API_PRESETS[preset].name).slice(0, 80),
-    baseUrl: String(c.baseUrl || API_PRESETS[preset].baseUrl).replace(/\/+$/, ""),
+    baseUrl: fixLocalHost(String(c.baseUrl || API_PRESETS[preset].baseUrl).trim().replace(/\/+$/, "")),
     apiKey: typeof c.apiKey === "string" ? c.apiKey : "",
     models: Array.isArray(c.models) ? [...new Set(c.models.filter((m) => typeof m === "string" && m.trim()).map((m) => m.trim()))].slice(0, 500) : [...(API_PRESETS[preset].models || [])],
     enabled: c.enabled !== false,
     listAll: c.listAll === true, // also offer every model the provider lists ("Show all models")
   };
+}
+
+// "localhost" can resolve to the IPv6 address first while a local server (or a
+// Docker port mapping) listens on IPv4 only; 127.0.0.1 always reaches it.
+function fixLocalHost(url) {
+  return url.replace(/^(https?:\/\/)localhost(?=[:/]|$)/i, "$1127.0.0.1");
 }
 
 export function maskSecret(s) {

@@ -12,7 +12,7 @@ import { Bus, attachSseClient } from "./events.js";
 import { normalizeSettings, publicSettings, applySettingsPatch, API_PRESETS, STYLE_PRESETS } from "./settings.js";
 import { AgentRegistry, AGENT_CATALOG } from "./agents/registry.js";
 import { ModelCatalog, listConnectionModels } from "./providers/index.js";
-import { detectLocalServers } from "./providers/local.js";
+import { detectLocalServers, findLocalBaseUrl } from "./providers/local.js";
 import { ModelAvailability } from "./providers/availability.js";
 import { TaskService } from "./tasks.js";
 import { MemoryService, parseMemoryImport } from "./memory.js";
@@ -60,7 +60,7 @@ export async function createApp({ port = appPort(), home = dataDir() } = {}) {
   const getSettings = () => settings;
 
   const registry = new AgentRegistry(getSettings);
-  const availability = new ModelAvailability({ store, getSettings, bus });
+  const availability = new ModelAvailability({ store, getSettings, bus, onOffline: () => repairLocalConnections() });
   const catalog = new ModelCatalog({ getSettings, availability });
   const memory = new MemoryService({ store, bus });
   const questions = new QuestionService({ bus });
@@ -77,6 +77,34 @@ export async function createApp({ port = appPort(), home = dataDir() } = {}) {
       bus.publish("opencode.event", { type: e.type, sessionId: e.sessionId, directory: e.directory, status: e.status });
   });
   oc.on("stream", (s) => bus.publish("opencode.stream", s));
+
+  // Local providers that moved port (e.g. FreeLLMAPI's desktop app on 31415
+  // instead of 3001) are pointed at the address that answers.
+  let repairing = null;
+  let lastRepair = 0;
+  async function repairLocalConnections({ force = false } = {}) {
+    if (repairing) return repairing;
+    if (!force && Date.now() - lastRepair < 60000) return [];
+    lastRepair = Date.now();
+    repairing = (async () => {
+      const changes = [];
+      for (const c of settings.connections) {
+        const preset = API_PRESETS[c.preset];
+        if (!c.enabled || !preset?.local || !preset.ports?.length) continue;
+        const url = await findLocalBaseUrl(c, preset.ports);
+        if (url) changes.push({ id: c.id, name: c.name, from: c.baseUrl, to: url });
+      }
+      if (changes.length) {
+        const next = structuredClone(settings);
+        for (const ch of changes) next.connections.find((x) => x.id === ch.id).baseUrl = ch.to;
+        await saveSettings(normalizeSettings(next));
+        for (const ch of changes) console.log(`[openchat] ${ch.name} answers at ${ch.to}, not ${ch.from}: switched.`);
+        bus.publish("connections.repaired", changes);
+      }
+      return changes;
+    })().finally(() => (repairing = null));
+    return repairing;
+  }
 
   async function saveSettings(next) {
     const prevOc = settings.agents.opencode;
@@ -131,10 +159,11 @@ export async function createApp({ port = appPort(), home = dataDir() } = {}) {
     }],
     // Re-check which models work with the current keys (all of them, now).
     ["POST", "/api/models/check", async () => {
+      const repaired = await repairLocalConnections({ force: true });
       const data = await catalog.list({ refresh: true, check: false });
       const r = await availability.check(data.models.filter((m) => m.probe), { force: true });
       catalog.invalidate();
-      return { ...r, ...(await catalog.list({ check: false })) };
+      return { ...r, repaired, ...(await catalog.list({ check: false })) };
     }],
     ["POST", "/api/local/detect", async ({ body }) => {
       const ports = Array.isArray(body?.ports) ? body.ports.filter((p) => Number.isInteger(p?.port) && p.port > 0 && p.port < 65536).slice(0, 20) : undefined;
@@ -545,6 +574,7 @@ export async function createApp({ port = appPort(), home = dataDir() } = {}) {
     });
     if (settings.agents.opencode.enabled) {
       oc.startEvents();
+      setTimeout(() => repairLocalConnections({ force: true }).catch(() => {}), 1500).unref?.();
       if (settings.agents.opencode.autoStart) oc.startServer().catch((e) => console.error(`[openchat] auto-start OpenCode failed: ${e.message}`));
       else oc.status().catch(() => {});
     }

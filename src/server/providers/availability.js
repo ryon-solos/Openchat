@@ -34,6 +34,7 @@ export function classify(status, message = "") {
     if (/api key/i.test(m)) return { ok: false, reason: "The key was rejected" };
     return { ok: true, transient: true }; // a parameter quirk, not an availability problem
   }
+  if (status === 503 && /no_providers_configured|no providers with an enabled key|no provider keys/i.test(m)) return { ok: false, reason: "No provider keys added yet (add some in its dashboard)" };
   if (status >= 500) return { ok: true, transient: true };
   return { ok: false, reason: `HTTP ${status}` };
 }
@@ -79,12 +80,14 @@ async function probeConnection(c, model) {
   } catch (err) {
     return { ok: false, reason: API_PRESETS[c.preset]?.local ? "Not running on this computer" : `Can't reach ${c.name}`, offline: true };
   }
-  return classify(res.status, res.ok ? "" : await readError(res));
+  const r = classify(res.status, res.ok ? "" : await readError(res));
+  if (r.reason === "The key was rejected" && c.preset === "freellmapi") r.reason = "Wrong key: copy the unified key (starts with freellmapi-) from FreeLLMAPI";
+  return r;
 }
 
 export class ModelAvailability {
-  constructor({ store, getSettings, bus }) {
-    Object.assign(this, { store, getSettings, bus });
+  constructor({ store, getSettings, bus, onOffline }) {
+    Object.assign(this, { store, getSettings, bus, onOffline });
     this.running = null;
     this.timer = null;
   }
@@ -128,6 +131,7 @@ export class ModelAvailability {
     if (!todo.length) return { checked: 0 };
     const s = this.getSettings();
     const results = {};
+    let offline = false;
     let i = 0;
     const worker = async () => {
       while (i < todo.length) {
@@ -139,12 +143,20 @@ export class ModelAvailability {
         } catch (err) {
           r = { ok: true, transient: true, reason: err.message };
         }
+        if (r.offline) offline = true;
         // A transient answer on a model we already knew about keeps the old verdict.
         if (r.transient && items[m.id]?.tag === this.tagFor(m.id)) continue;
         results[m.id] = { ok: r.ok, reason: r.reason || undefined, at: Date.now(), tag: this.tagFor(m.id) };
       }
     };
     await Promise.all([worker(), worker(), worker()]);
+    // A local app that didn't answer may just be on another port: look, and re-check.
+    if (offline && this.onOffline) {
+      const fixed = await this.onOffline().catch(() => []);
+      if (fixed?.length) {
+        for (const id of Object.keys(results)) if (fixed.some((f) => id.startsWith(`api:${f.id}/`))) delete results[id];
+      }
+    }
     await this.store.updateDoc(DOC, { items: {} }, (doc) => {
       Object.assign(doc.items, results);
       return doc;

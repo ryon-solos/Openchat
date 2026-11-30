@@ -692,6 +692,14 @@ async function models() {
           h("span", { class: "switch" }, listAll, h("span")),
           h("span", {}, h("b", {}, "Show all models"), h("span", { class: "muted" }, c.preset === "freellmapi" ? " in the model menu, so you can pick a specific one instead of auto" : " this provider offers in the model menu, not just your list")),
         ),
+        !showAdv() && p.local
+          ? h(
+              "div",
+              { class: "field" },
+              h("label", {}, "Address", h("span", { class: "muted" }, c.preset === "freellmapi" ? "desktop app: port 31415 · Docker: 3001 (found automatically)" : "found automatically")),
+              base,
+            )
+          : null,
         showAdv()
           ? h(
               "div",

@@ -97,6 +97,9 @@ Duplicates are skipped. You can export your memories as a file too.
 - **Show all models:** a per-provider switch that lists every model the provider offers.
   On FreeLLMAPI it lets you pick a specific model instead of `auto`; on OpenRouter, paid
   models are marked unavailable when your account has no credit.
+- **FreeLLMAPI:** install it (desktop app or Docker), add a few free provider keys in its
+  dashboard, and paste its unified key (`freellmapi-…`) into OpenChat. The desktop app
+  listens on port 31415 and Docker on 3001; OpenChat finds whichever is running.
 - **Local models:** "Detect models on this computer" finds Ollama, LM Studio, Jan,
   llama.cpp, vLLM, GPT4All, KoboldCpp, FreeLLMAPI and TokenRouter on their usual ports and
   connects them in one click.

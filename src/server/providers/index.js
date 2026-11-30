@@ -42,6 +42,14 @@ async function remoteModels(c) {
     ]);
     const free = (m) => m.id.endsWith(":free") || (Number(m.pricing?.prompt) === 0 && Number(m.pricing?.completion) === 0);
     out = { models: (list.data || []).map((m) => ({ id: m.id, free: free(m) })), freeTier: !!key?.data?.is_free_tier };
+  } else if (c.preset === "freellmapi") {
+    // FreeLLMAPI marks each model available or not (no key / disabled / used up).
+    const r = await fetch(`${c.baseUrl}/models?available=true`, { headers: c.apiKey ? { authorization: `Bearer ${c.apiKey}` } : {}, signal: AbortSignal.timeout(15000) });
+    if (r.status === 401) throw new Error("FreeLLMAPI rejected the key");
+    if (!r.ok) throw new Error(`FreeLLMAPI /models returned ${r.status}`);
+    const data = await r.json();
+    const rows = (data.data || []).filter((m) => m.available !== false && m.execution_status !== "needsKey");
+    out = { models: rows.map((m) => ({ id: m.id, name: m.name })), freeTier: false };
   } else {
     const ids = c.kind === "anthropic" ? await listAnthropicModels(c) : await listOpenAIModels(c);
     out = { models: ids.map((id) => ({ id })), freeTier: false };
@@ -96,7 +104,7 @@ export class ModelCatalog {
           const remote = await remoteModels(c);
           for (const m of remote.models) {
             if (seen.has(m.id)) continue;
-            const entry = { id: `api:${c.id}/${m.id}`, model: m.id, connectionId: c.id, name: m.id, group: c.name, source: "api", ready, local: !!preset.local, probe: false, listed: true };
+            const entry = { id: `api:${c.id}/${m.id}`, model: m.id, connectionId: c.id, name: m.name && m.name !== m.id && c.preset === "freellmapi" ? `${m.name}` : m.id, group: c.name, source: "api", ready, local: !!preset.local, probe: false, listed: true };
             if (remote.freeTier && !m.free) Object.assign(entry, { status: "unavailable", reason: "Paid model: this OpenRouter account has no credit" });
             if (m.free) entry.free = true;
             models.push(entry);
