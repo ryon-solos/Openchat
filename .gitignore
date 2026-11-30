@@ -1,0 +1,4 @@
+node_modules/
+.openchat/
+*.log
+.DS_Store
