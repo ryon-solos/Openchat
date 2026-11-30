@@ -33,7 +33,7 @@ export const API_PRESETS = {
 
 export function defaultSettings() {
   return {
-    version: 1,
+    version: 2,
     general: {
       simpleMode: true, // beginner-friendly UI and plain-language replies
       showAdvanced: false,
@@ -95,7 +95,7 @@ export function defaultSettings() {
         directory: "", // project folder for delegated tasks; empty = OpenCode server's own cwd
         agent: "build",
         model: "", // "<providerID>/<modelID>" for delegated tasks; empty = OpenCode default
-        autoStart: false,
+        autoStart: true, // start `opencode serve` whenever OpenChat needs it and nothing answers
         binary: "opencode",
         chatDirectory: path.join(dataDir(), "chat-workspace"),
         useChatAgent: true,
@@ -154,6 +154,10 @@ export function mergeKnown(shape, base, patch) {
 export function normalizeSettings(raw) {
   const defaults = defaultSettings();
   const merged = mergeKnown(defaults, defaults, raw || {});
+  // v2: auto-start became the default. Older setups saved it off when they
+  // couldn't find OpenCode, which left people with "can't load models".
+  if (raw && Object.keys(raw).length && !(Number(raw.version) >= 2)) merged.agents.opencode.autoStart = true;
+  merged.version = defaults.version;
   merged.connections = (Array.isArray(raw?.connections) ? raw.connections : []).map(normalizeConnection).filter(Boolean);
   return merged;
 }

@@ -62,7 +62,7 @@ export class TaskService {
     return task;
   }
 
-  async create({ conversationId, agentId = "opencode", title, prompt, directory, agent, model, followUpOf, source = "chat", context, confirm }) {
+  async create({ conversationId, agentId = "opencode", title, prompt, directory, agent, model, followUpOf, source = "chat", context, confirm, project }) {
     if (!prompt || typeof prompt !== "string") throw Object.assign(new Error("A task needs a prompt"), { status: 400 });
     const settings = this.getSettings();
     const oc = settings.agents.opencode;
@@ -74,6 +74,7 @@ export class TaskService {
       title: truncate(title || prompt.split("\n")[0], 120),
       prompt,
       context: context || "",
+      project: project || parent?.project || null, // { id, name } when the chat is in an OpenChat project
       directory: directory || parent?.directory || oc.directory || "",
       agent: agent || oc.agent || "",
       model: model || oc.model || "",
@@ -108,6 +109,7 @@ export class TaskService {
     const lines = [task.prompt.trim(), "", "---", "Sent from OpenChat (the user's chat app)."];
     lines.push(`OpenChat task id: ${task.id}`);
     if (s.profile.nickname) lines.push(`The user's name: ${s.profile.nickname}`);
+    if (task.project) lines.push(`OpenChat project: "${task.project.name}" (${task.project.id}). Its instructions and reference files are available through \`openchat_get_project\`.`);
     if (task.context && s.delegation.includeContext) lines.push("", "Relevant excerpt of the chat that led to this task:", task.context);
     lines.push(
       "",
@@ -124,8 +126,12 @@ export class TaskService {
     task.error = null;
     await this.#save(task);
     try {
-      const st = await adapter.status();
-      if (!st.connected) throw new Error(`OpenCode is not reachable at ${st.baseUrl}. Start it with \`opencode serve\` (or enable auto-start in Settings → Coding agents), then press Retry.`);
+      let st = await adapter.status();
+      if (!st.connected && (await adapter.ensureRunning?.())) st = await adapter.status();
+      if (!st.connected)
+        throw new Error(
+          `OpenCode is not reachable at ${st.baseUrl}.${adapter.lastStartError ? ` OpenChat tried to start it: ${adapter.lastStartError}` : ""} Start it from Settings → Coding helper (or run \`opencode serve\`), then press Retry.`,
+        );
       if (!task.sessionId) {
         const session = await adapter.createSession({
           directory: task.directory || undefined,

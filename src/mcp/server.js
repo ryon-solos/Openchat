@@ -139,6 +139,40 @@ export const TOOLS = [
     },
   },
   {
+    name: "openchat_list_projects",
+    description: "List the user's OpenChat projects (named groups of chats with shared instructions, reference files and an optional project folder).",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    run: async () =>
+      (await api("GET", "/api/projects")).items.map((p) => ({ id: p.id, name: p.name, description: p.description || undefined, folder: p.directory || undefined, chats: p.chatCount, files: (p.files || []).map((f) => f.name) })),
+  },
+  {
+    name: "openchat_get_project",
+    description: "Read one OpenChat project: its instructions, folder, chats, and (optionally) the text of its reference files. Use it when a task comes from a project chat.",
+    inputSchema: {
+      type: "object",
+      properties: { project_id: str("Project id (proj_...)"), include_files: { type: "boolean", description: "Also return the text of the project's files (default false)" } },
+      required: ["project_id"],
+      additionalProperties: false,
+    },
+    run: async ({ project_id, include_files = false }) => {
+      const p = await api("GET", `/api/projects/${encodeURIComponent(project_id)}`);
+      const out = {
+        id: p.id,
+        name: p.name,
+        description: p.description || undefined,
+        instructions: p.instructions || undefined,
+        folder: p.directory || undefined,
+        memory: p.memoryMode,
+        chats: p.chats.map((c) => ({ id: c.id, title: c.title, summary: c.summary })),
+        files: (p.files || []).map((f) => ({ id: f.id, name: f.name, chars: f.chars })),
+      };
+      if (include_files) {
+        for (const f of out.files) f.text = (await api("GET", `/api/projects/${encodeURIComponent(p.id)}/files/${encodeURIComponent(f.id)}`)).text.slice(0, 40000);
+      }
+      return out;
+    },
+  },
+  {
     name: "openchat_read_conversation",
     description: "Read an OpenChat conversation as a transcript, to get the context or requirements the user discussed in chat.",
     inputSchema: {

@@ -1,7 +1,7 @@
 // Coding-agent registry.
 //
 // OpenChat talks to coding agents through adapters. OpenCode is implemented;
-// the others are listed so the Settings → Coding agents page can show them and
+// the others are listed so the Settings → Coding helper page can show them and
 // so adding one is a matter of writing an adapter with this contract:
 //
 //   class XAdapter extends EventEmitter {

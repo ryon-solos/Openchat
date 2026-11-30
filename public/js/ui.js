@@ -65,6 +65,13 @@ const P = {
   arrowRight: '<path d="M5 12h14M13 6l6 6-6 6"/>',
   download: '<path d="M12 3v12M7 10l5 5 5-5M5 21h14"/>',
   upload: '<path d="M12 21V9M7 14l5-5 5 5M5 3h14"/>',
+  folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+  folderPlus: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM12 10v6M9 13h6"/>',
+  file: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h4"/>',
+  move: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM10 13h6M13 10l3 3-3 3"/>',
+  chat: '<path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/>',
+  lock: '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
+  back: '<path d="M19 12H5M11 6l-6 6 6 6"/>',
 };
 
 export function icon(name, cls = "") {
@@ -221,4 +228,32 @@ export function debounce(fn, ms) {
     clearTimeout(t);
     t = setTimeout(() => fn(...a), ms);
   };
+}
+
+// A general modal: title, body nodes, and footer buttons. Returns { close, el }.
+export function dialog({ title, body = [], actions = [], wide = false, onClose } = {}) {
+  const root = document.getElementById("modal-root");
+  const close = () => {
+    backdrop.remove();
+    document.removeEventListener("keydown", onKey, true);
+    onClose?.();
+  };
+  const onKey = (e) => {
+    if (e.key === "Escape" && root.lastElementChild === backdrop) {
+      e.stopPropagation();
+      close();
+    }
+  };
+  const el = h(
+    "div",
+    { class: `modal small dialog ${wide ? "wide" : ""}`, role: "dialog", "aria-modal": "true", "aria-label": title },
+    h("div", { class: "dialog-head" }, h("h3", {}, title), h("button", { class: "icon-btn", "aria-label": "Close", onclick: close }, icon("x"))),
+    h("div", { class: "dialog-body" }, body),
+    actions.length ? h("div", { class: "row" }, actions) : null,
+  );
+  const backdrop = h("div", { class: "modal-backdrop", onmousedown: (e) => e.target === backdrop && close() }, el);
+  root.append(backdrop);
+  document.addEventListener("keydown", onKey, true);
+  setTimeout(() => el.querySelector("input:not([type=checkbox]), textarea")?.focus(), 0);
+  return { close, el };
 }

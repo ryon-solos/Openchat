@@ -38,6 +38,8 @@ write your summaries and questions in plain words.
 - `bin/openchat.js`: CLI (`start`, `setup`, `update`, `mcp`, `doctor`, `config`)
 - `src/setup.js`: the setup command; `src/server/updater.js`: git-based self-update
 - `src/server/`: HTTP API, storage (`~/.openchat`), chat orchestration, providers, tasks
+- `src/server/projects.js`: projects (instructions, files, project-only memory, folder)
+- `src/server/agents/find-opencode.js`: locates the `opencode` binary for auto-start
 - `src/server/live.js` + `src/server/ws.js`: live voice (browser <-> OpenChat <-> Gemini Live)
 - `src/server/agents/`: coding-agent adapters. `opencode.js` is the OpenCode adapter; add
   new agents by implementing the contract in `registry.js` and flipping `available: true`

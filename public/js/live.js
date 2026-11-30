@@ -176,6 +176,11 @@ class LiveSession {
       case "connecting":
         this.#setState("connecting", "Connecting…");
         break;
+      case "reconnecting":
+        this.ready = false;
+        this.#stopPlayback();
+        this.#setState("connecting", "Reconnecting… one moment");
+        break;
       case "ready":
         this.ready = true;
         this.#setState("listening", "Listening… just start talking");
