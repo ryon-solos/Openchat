@@ -4,6 +4,7 @@ const CANDIDATES = [
   { name: "Ollama", preset: "ollama", port: 11434 },
   { name: "LM Studio", preset: "lmstudio", port: 1234 },
   { name: "FreeLLMAPI", preset: "freellmapi", port: 3001, needsKey: true },
+  { name: "FreeLLMAPI (desktop app)", preset: "freellmapi", port: 31415, needsKey: true },
   { name: "TokenRouter", preset: "tokenrouter", port: 7050, needsKey: true },
   { name: "Jan", preset: "local", port: 1337 },
   { name: "llama.cpp / LocalAI", preset: "local", port: 8080 },
@@ -33,4 +34,30 @@ export async function detectLocalServers({ host = "127.0.0.1", ports } = {}) {
   const list = ports ? ports.map((p) => ({ name: `Server on port ${p.port}`, preset: "local", ...p })) : CANDIDATES;
   const found = await Promise.all(list.map((c) => probe(c, host)));
   return found.filter(Boolean);
+}
+
+// Any HTTP answer (even 401 "wrong key") means something is listening there.
+async function answers(baseUrl) {
+  try {
+    await fetch(`${baseUrl}/models`, { signal: AbortSignal.timeout(1500) });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// A local provider that doesn't answer at its saved address: try the other
+// ports its app is known to use (FreeLLMAPI: 3001 for Docker/source, 31415
+// for the desktop app). Returns the address that answers, or null.
+export async function findLocalBaseUrl(connection, ports = []) {
+  if (await answers(connection.baseUrl)) return null;
+  const extra = String(process.env.OPENCHAT_EXTRA_LOCAL_PORTS || "")
+    .split(",")
+    .map(Number)
+    .filter((p) => p > 0);
+  for (const port of [...ports, ...extra]) {
+    const url = `http://127.0.0.1:${port}/v1`;
+    if (url !== connection.baseUrl && (await answers(url))) return url;
+  }
+  return null;
 }
