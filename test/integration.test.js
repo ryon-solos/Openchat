@@ -159,6 +159,31 @@ test("without a Google AI Studio key, chat explains how to connect", async () =>
   await call("PATCH", "/api/settings", { live: { apiKey: key } });
 });
 
+test("availability: models a free key can't use are hidden; paid-only provider models too", async () => {
+  gm.state.paidOnly = new Set(["gemini-pro-latest"]);
+  const checked = (await call("POST", "/api/models/check")).data;
+  const pro = checked.models.find((m) => m.id === "gemini/gemini-pro-latest");
+  assert.equal(pro.status, "unavailable");
+  assert.equal(pro.reason, "Not included in your free plan");
+  assert.equal(checked.models.find((m) => m.id === "gemini/gemini-flash-latest").status, "ok");
+  assert.ok(gm.state.probes.includes("gemini-flash-latest"));
+
+  oa.state.paidModels = ["gpt-paid"];
+  await call("PATCH", "/api/settings", { connections: [{ id: "chk", preset: "custom", kind: "openai", name: "Mixed", baseUrl: oa.url, apiKey: "sk-y", models: ["gpt-mock", "gpt-paid"] }] });
+  const after = (await call("POST", "/api/models/check")).data.models;
+  assert.equal(after.find((m) => m.id === "api:chk/gpt-mock").status, "ok");
+  const paid = after.find((m) => m.id === "api:chk/gpt-paid");
+  assert.equal(paid.status, "unavailable");
+  assert.equal(paid.reason, "Needs credit (paid model)");
+
+  // "Show all models": every model the provider lists joins the menu.
+  await call("PATCH", "/api/settings", { connections: [{ id: "chk", preset: "custom", kind: "openai", name: "Mixed", baseUrl: oa.url, apiKey: "sk-y", models: ["gpt-mock"], listAll: true }] });
+  const all = (await call("GET", "/api/models?refresh=1")).data.models.filter((m) => m.connectionId === "chk").map((m) => m.model);
+  assert.deepEqual(all.sort(), ["gpt-mock", "gpt-mock-mini"]);
+  await call("PATCH", "/api/settings", { connections: [] });
+  gm.state.paidOnly = new Set();
+});
+
 test("providers: presets come with editable model lists, and local servers are detected", async () => {
   const boot = (await call("GET", "/api/bootstrap")).data;
   for (const id of ["freellmapi", "openrouter", "nvidia", "tokenrouter", "deepseek", "anthropic", "openai", "kimi", "zai"]) assert.ok(boot.apiPresets[id], id);

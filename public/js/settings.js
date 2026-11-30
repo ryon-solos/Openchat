@@ -307,6 +307,7 @@ function general() {
       "Chat",
       null,
       toggle("general.sendOnEnter", "Send with Enter", "Off: Enter adds a new line and Ctrl/⌘+Enter sends."),
+      toggle("general.openAsApp", "Open in its own window", "The OpenChat icon in your app menu opens it as a separate app window (with its own icon) instead of a browser tab. Needs Chrome, Edge or Brave."),
       toggle("general.autoScroll", "Auto-scroll", "Follow new text while a reply streams in."),
     ),
     section(
@@ -647,7 +648,28 @@ async function models() {
     const enabled = h("input", { type: "checkbox", checked: c.enabled });
     const kind = h("select", { class: "select" }, h("option", { value: "openai", selected: c.kind === "openai" }, "OpenAI-compatible"), h("option", { value: "anthropic", selected: c.kind === "anthropic" }, "Anthropic Messages"));
     const modelsTa = h("textarea", { class: "textarea", rows: 3, placeholder: "One model id per line, e.g. deepseek-chat" }, c.models.join("\n"));
-    const collect = () => ({ ...c, name: name.value.trim() || c.name, baseUrl: base.value.trim(), apiKey: key.value, kind: kind.value, enabled: enabled.checked, models: modelsTa.value.split(/[\n,]+/).map((x) => x.trim()).filter(Boolean) });
+    const listAll = h("input", { type: "checkbox", checked: !!c.listAll, "aria-label": "Show all models" });
+    const collect = () => ({ ...c, name: name.value.trim() || c.name, baseUrl: base.value.trim(), apiKey: key.value, kind: kind.value, enabled: enabled.checked, listAll: listAll.checked, models: modelsTa.value.split(/[\n,]+/).map((x) => x.trim()).filter(Boolean) });
+    listAll.addEventListener("change", async () => {
+      await saveConns(S().connections.map((x) => (x.id === c.id ? collect() : x)));
+      toast(listAll.checked ? "Every model it offers now shows up in the model menu" : "Only your list shows up in the model menu", "ok");
+    });
+    const verdicts = ctx.getState().models.models.filter((m) => m.connectionId === c.id && !m.listed);
+    const statusRow = verdicts.length
+      ? h(
+          "div",
+          { class: "model-status" },
+          verdicts.map((m) =>
+            h(
+              "span",
+              { class: `ms ${m.status}`, title: m.reason || (m.status === "ok" ? "Works with your key" : "Not checked yet") },
+              m.status === "ok" ? "✓ " : m.status === "unavailable" ? "✗ " : "… ",
+              m.model,
+              m.status === "unavailable" && m.reason ? h("span", { class: "why-s" }, ` · ${m.reason}`) : null,
+            ),
+          ),
+        )
+      : null;
     const others = () => S().connections.map((x) => (x.id === c.id ? collect() : x));
     return h(
       "div",
@@ -663,7 +685,13 @@ async function models() {
           h("label", {}, "API key", p.keyUrl ? h("a", { href: p.keyUrl, target: "_blank", rel: "noopener" }, p.local ? "How to install ↗" : "Get a key ↗") : null),
           key,
         ),
-        h("div", { class: "field" }, h("label", {}, "Models you can pick", h("span", { class: "muted" }, "edit freely: one per line")), modelsTa),
+        h("div", { class: "field" }, h("label", {}, "Models you can pick", h("span", { class: "muted" }, "edit freely: one per line")), modelsTa, statusRow),
+        h(
+          "label",
+          { class: "field inline listall" },
+          h("span", { class: "switch" }, listAll, h("span")),
+          h("span", {}, h("b", {}, "Show all models"), h("span", { class: "muted" }, c.preset === "freellmapi" ? " in the model menu, so you can pick a specific one instead of auto" : " this provider offers in the model menu, not just your list")),
+        ),
         showAdv()
           ? h(
               "div",
@@ -733,7 +761,7 @@ async function models() {
   const defWrap = h("div");
   const drawDefault = () => {
     const cat = ctx.getState().models;
-    const ready = cat.models.filter((m) => m.ready);
+    const ready = cat.models.filter((m) => m.ready && m.status !== "unavailable");
     const cur = S().model.selected || cat.defaultModel;
     const sel = h("select", { class: "select", "aria-label": "Default model" });
     let group = null;
@@ -834,6 +862,33 @@ async function models() {
       "Which model answers",
       null,
       defWrap,
+      row(
+        "Check which models work",
+        "OpenChat sends each model a one-word test so the menu only shows models your keys can really use (free keys can't use paid models). It re-checks daily.",
+        h(
+          "button",
+          {
+            class: "btn sm",
+            onclick: async (e) => {
+              e.target.disabled = true;
+              e.target.textContent = "Checking…";
+              try {
+                const r = await post("/api/models/check");
+                ctx.getState().models = r;
+                const off = r.models.filter((m) => m.status === "unavailable" && m.ready).length;
+                toast(off ? `${off} models hidden: your keys can't use them` : "All your models work", "ok");
+                drawConns();
+                drawDefault();
+              } catch (err) {
+                toast(err.message, "err");
+              }
+              e.target.disabled = false;
+              e.target.textContent = "Check now";
+            },
+          },
+          "Check now",
+        ),
+      ),
       toggle("model.webSearch", "Search the web for every message", "Or switch it on for one message with the globe button next to the message box. Gemini, Claude and OpenRouter use their own search; for other providers OpenChat searches and passes the results along."),
     ),
     section("Add a provider", "Add as many as you like. Each one's models show up in the model menu, so you can pick per chat.", tiles),

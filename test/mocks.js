@@ -164,6 +164,12 @@ export async function startMockOpenAI() {
     if (req.url === "/v1/models") return json(res, 200, { data: [{ id: "gpt-mock" }, { id: "gpt-mock-mini" }] });
     if (req.url === "/v1/chat/completions") {
       const b = await body(req);
+      // Availability checks (a one-word prompt, a few tokens) never consume scripted replies.
+      if (b.messages?.length === 1 && b.messages[0].content === "hi" && (b.max_tokens || b.max_completion_tokens) <= 16) {
+        (state.probes ||= []).push(b.model);
+        if ((state.paidModels || []).includes(b.model)) return json(res, 402, { error: { message: "Insufficient credits" } });
+        return json(res, 200, { choices: [{ message: { content: "H" } }] });
+      }
       // Background title requests get their own answer so they never consume scripted replies.
       const isTitle = String(b.messages?.[0]?.content || "").startsWith("You write short titles");
       if (isTitle) (state.titleRequests ||= []).push(b);
@@ -190,11 +196,22 @@ export async function startMockGemini() {
     titleRequests: [],
     reply: ({ text }) => `Gemini says: ${text}`,
     grounding: null, // [{ uri, title }] to attach as search sources
+    probes: [],
+    paidOnly: new Set(), // model ids a free key can't use
     models: [{ name: "models/gemini-flash-latest", displayName: "Gemini Flash Latest", supportedGenerationMethods: ["generateContent"] }, { name: "models/gemini-9-ultra", displayName: "Gemini 9 Ultra", supportedGenerationMethods: ["generateContent"] }],
   };
   const server = http.createServer(async (req, res) => {
     const u = new URL(req.url, "http://x");
     if (req.method === "GET" && u.pathname.endsWith("/models")) return json(res, 200, { models: state.models });
+    // Availability check: one tiny non-streaming request per model.
+    const probe = /\/models\/([^/:]+):generateContent$/.exec(u.pathname);
+    if (probe && req.method === "POST") {
+      await body(req);
+      const id = decodeURIComponent(probe[1]);
+      state.probes.push(id);
+      if (state.paidOnly.has(id)) return json(res, 429, { error: { code: 429, message: `Quota exceeded for metric: generate_content_free_tier_requests, limit: 0, model: ${id}`, status: "RESOURCE_EXHAUSTED" } });
+      return json(res, 200, { candidates: [{ content: { parts: [{ text: "H" }] }, finishReason: "MAX_TOKENS" }] });
+    }
     const m = /\/models\/([^/:]+):streamGenerateContent$/.exec(u.pathname);
     if (m && req.method === "POST") {
       if (req.headers["x-goog-api-key"] !== state.key && state.key) return json(res, 400, { error: { message: "API key not valid" } });

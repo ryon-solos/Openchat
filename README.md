@@ -51,6 +51,14 @@ chat when you ask. An animated visualiser reacts to your voice and to OpenChat's
   chats, and it can hand a long or hard question to your main chat model and read you the answer.
 - Every call is saved as a chat with a transcript, and feeds the shared memory.
 
+### App icon
+OpenChat has its own icon in the browser tab, as an installable web app, and in your app
+menu: a `.desktop` entry on Linux, a Start-menu shortcut on Windows, and
+`~/Applications/OpenChat.app` on macOS. The launcher opens OpenChat in its own window
+(Chrome, Edge or Brave in app mode) so the icon shows in the taskbar or Dock; turn that off
+in Settings → General → "Open in its own window". Rebuild the icon files from
+`public/icons/openchat.svg` with `node scripts/build-icons.mjs` (needs Playwright).
+
 ### Projects
 Group chats into projects, like ChatGPT Projects. Each project has its own home page with:
 
@@ -81,7 +89,14 @@ Duplicates are skipped. You can export your memories as a file too.
   TokenRouter, DeepSeek, Anthropic, OpenAI, Kimi, Z.ai, Groq, Mistral, xAI, or any
   OpenAI-compatible server. Each comes with a starter list of model names you can edit;
   nothing has to be fetched (a "Load list from provider" button is there if you want it).
-- **Pick the model** per chat from the menu at the top, or set a default.
+- **Pick the model** per chat from the small menu in the message box (with search), or set a default.
+- **Only models that work are listed.** OpenChat sends each model a one-word test and hides
+  the ones your keys can't use (for example paid-only models on a free Gemini key, or a
+  provider account with no credit). The hidden ones are one click away with the reason.
+  It re-checks daily, or press "Check now" in Settings → AI models & keys.
+- **Show all models:** a per-provider switch that lists every model the provider offers.
+  On FreeLLMAPI it lets you pick a specific model instead of `auto`; on OpenRouter, paid
+  models are marked unavailable when your account has no credit.
 - **Local models:** "Detect models on this computer" finds Ollama, LM Studio, Jan,
   llama.cpp, vLLM, GPT4All, KoboldCpp, FreeLLMAPI and TokenRouter on their usual ports and
   connects them in one click.

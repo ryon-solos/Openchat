@@ -13,6 +13,7 @@ import { normalizeSettings, publicSettings, applySettingsPatch, API_PRESETS, STY
 import { AgentRegistry, AGENT_CATALOG } from "./agents/registry.js";
 import { ModelCatalog, listConnectionModels } from "./providers/index.js";
 import { detectLocalServers } from "./providers/local.js";
+import { ModelAvailability } from "./providers/availability.js";
 import { TaskService } from "./tasks.js";
 import { MemoryService, parseMemoryImport } from "./memory.js";
 import { QuestionService } from "./questions.js";
@@ -31,6 +32,8 @@ const MIME = {
   ".ico": "image/x-icon",
   ".json": "application/json; charset=utf-8",
   ".woff2": "font/woff2",
+  ".webmanifest": "application/manifest+json",
+  ".icns": "image/icns",
 };
 
 export function mcpConfigSnippet() {
@@ -57,7 +60,8 @@ export async function createApp({ port = appPort(), home = dataDir() } = {}) {
   const getSettings = () => settings;
 
   const registry = new AgentRegistry(getSettings);
-  const catalog = new ModelCatalog({ getSettings });
+  const availability = new ModelAvailability({ store, getSettings, bus });
+  const catalog = new ModelCatalog({ getSettings, availability });
   const memory = new MemoryService({ store, bus });
   const questions = new QuestionService({ bus });
   const tasks = await new TaskService({ store, bus, registry, getSettings }).init();
@@ -124,6 +128,13 @@ export async function createApp({ port = appPort(), home = dataDir() } = {}) {
     ["GET", "/api/models", async ({ url }) => {
       const data = await catalog.list({ refresh: url.searchParams.has("refresh") });
       return { ...data, selected: settings.model.selected };
+    }],
+    // Re-check which models work with the current keys (all of them, now).
+    ["POST", "/api/models/check", async () => {
+      const data = await catalog.list({ refresh: true, check: false });
+      const r = await availability.check(data.models.filter((m) => m.probe), { force: true });
+      catalog.invalidate();
+      return { ...r, ...(await catalog.list({ check: false })) };
     }],
     ["POST", "/api/local/detect", async ({ body }) => {
       const ports = Array.isArray(body?.ports) ? body.ports.filter((p) => Number.isInteger(p?.port) && p.port > 0 && p.port < 65536).slice(0, 20) : undefined;
