@@ -952,7 +952,7 @@ async function agentsSimple() {
   };
   const whyEl = h("div", { class: "why", hidden: true });
   const startRow = h("div", { class: "btn-row", hidden: true }, startBtn);
-  const noteEl = h("p", { class: "fine", hidden: true }, "Having OpenCode open in a terminal isn't enough: OpenChat needs OpenCode's server. Press Start (or keep “Start it automatically” on) and OpenChat runs it for you in the background.");
+  const noteEl = h("p", { class: "fine", hidden: true }, "OpenChat finds OpenCode by itself when it's running (OpenCode 2 runs a background service; OpenCode 1 needs “opencode serve”). If it isn't running, press Start, or keep “Start it automatically” on.");
   refresh();
   return [
     section(
@@ -1012,13 +1012,13 @@ async function agents() {
     section("Connected coding agents", "OpenChat sends coding work to these agents. OpenCode is supported today; the others are on the roadmap and will appear here when their adapters land.", ...cards),
     section(
       "OpenCode connection",
-      "OpenChat talks to OpenCode's HTTP server (`opencode serve`). The OpenCode terminal app does not open that port by itself, so keep auto-start on or run `opencode serve --port 4096` yourself.",
+      "OpenChat finds OpenCode by itself: OpenCode 2.x through its background service (address and password come from ~/.local/state/opencode/service.json), OpenCode 1.x through `opencode serve` at the address below.",
       errEl,
       toggle("agents.opencode.enabled", "Enable OpenCode"),
-      text("agents.opencode.baseUrl", "Server URL", "Where `opencode serve` listens.", { placeholder: "http://127.0.0.1:4096" }),
+      text("agents.opencode.baseUrl", "Server address (OpenCode 1.x)", "Leave it as is unless your OpenCode server runs somewhere else. OpenCode 2.x is found automatically.", { placeholder: "http://127.0.0.1:4096" }),
       text("agents.opencode.username", "Username", "Only if you set OPENCODE_SERVER_PASSWORD.", { placeholder: "opencode" }),
       text("agents.opencode.password", "Password", "Only if your OpenCode server is password-protected.", { type: "password" }),
-      toggle("agents.opencode.autoStart", "Start OpenCode automatically", "Run `opencode serve` in the background whenever OpenChat needs it and nothing answers."),
+      toggle("agents.opencode.autoStart", "Start OpenCode automatically", "When a job needs OpenCode and it isn't running, start it in the background (`opencode service start` on 2.x, `opencode serve` on 1.x)."),
       text("agents.opencode.binary", "OpenCode command", "Command or full path used for auto-start. OpenChat also looks in the usual install folders.", { placeholder: "opencode" }),
       row(
         "Connection",

@@ -7,8 +7,10 @@ or to work on its code. There is no downloadable installer: SETUP.md tells you e
 OpenChat is a local chat app (web UI on `http://127.0.0.1:4317`) that is wired into
 OpenCode two ways:
 
-- **OpenChat → OpenCode**: OpenChat calls OpenCode's HTTP server (`opencode serve`,
-  default `http://127.0.0.1:4096`) to use OpenCode's models for chat and to run coding tasks.
+- **OpenChat → OpenCode**: OpenChat calls OpenCode's HTTP API to run coding tasks: the 2.x
+  background service (found through `~/.local/state/opencode/service.json`) or a 1.x
+  `opencode serve` (default `http://127.0.0.1:4096`). Chat itself runs on Google AI Studio
+  (Gemini) or the providers the user adds, not on OpenCode's models.
 - **OpenCode → OpenChat**: OpenCode launches OpenChat's MCP server (stdio), which gives
   OpenCode tools such as `openchat_report_task_result`, `openchat_read_conversation`,
   `openchat_send_message` and `openchat_ask_user`.
@@ -41,7 +43,8 @@ write your summaries and questions in plain words.
 - `src/server/projects.js`: projects (instructions, files, project-only memory, folder)
 - `src/server/agents/find-opencode.js`: locates the `opencode` binary for auto-start
 - `src/server/live.js` + `src/server/ws.js`: live voice (browser <-> OpenChat <-> Gemini Live)
-- `src/server/agents/`: coding-agent adapters. `opencode.js` is the OpenCode adapter; add
+- `src/server/agents/`: coding-agent adapters. `opencode.js` is the OpenCode adapter (1.x and
+  2.x; `opencode-v2.js` finds the 2.x service and translates its API); add
   new agents by implementing the contract in `registry.js` and flipping `available: true`
 - `src/mcp/server.js`: the stdio MCP server (hand-written JSON-RPC, no SDK)
 - `public/`: the web UI (plain ES modules, no build step); `public/js/live.js` and

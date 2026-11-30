@@ -10,6 +10,8 @@ import net from "node:net";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "openchat-autostart-"));
 process.env.OPENCHAT_HOME = home;
+process.env.OPENCHAT_NO_REFRESH_INSTALL = "1"; // never touch the real OpenCode config or launchers
+process.env.XDG_STATE_HOME ??= fs.mkdtempSync(path.join(os.tmpdir(), "openchat-xdgstate-")); // never pick up a real OpenCode 2.x service
 process.env.OPENCHAT_NO_AUTO_UPDATE = "1";
 
 const freePort = () =>

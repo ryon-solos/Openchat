@@ -14,6 +14,8 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "openchat-test-"));
 const PORT = 43100 + Math.floor(Math.random() * 800);
 process.env.OPENCHAT_HOME = home;
+process.env.OPENCHAT_NO_REFRESH_INSTALL = "1"; // never touch the real OpenCode config or launchers
+process.env.XDG_STATE_HOME ??= fs.mkdtempSync(path.join(os.tmpdir(), "openchat-xdgstate-")); // never pick up a real OpenCode 2.x service
 process.env.OPENCHAT_PORT = String(PORT);
 
 process.env.OPENCHAT_SEARCH_URL = "http://127.0.0.1:1/unused";

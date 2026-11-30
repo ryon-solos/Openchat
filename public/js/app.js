@@ -393,7 +393,10 @@ function renderSideFooter() {
 
 // ---------------------------------------------------------------- top bar
 function currentModelId() {
-  return S.current?.model || S.modelOverride || S.settings.model.selected || S.models.defaultModel || "";
+  // A saved default that doesn't work with the key is skipped for the working default.
+  const saved = S.settings.model.selected;
+  const savedOk = saved && S.models.models.find((m) => m.id === saved)?.status !== "unavailable";
+  return S.current?.model || S.modelOverride || (savedOk ? saved : "") || S.models.defaultModel || "";
 }
 function modelLabel(id) {
   const m = S.models.models.find((x) => x.id === id);
@@ -2098,7 +2101,7 @@ function renderPanelStatus() {
   fill(panelStatusEl, 
     h("div", { class: "row" }, h("span", { class: `dot ${oc.connected ? "ok" : "bad"}` }), h("b", {}, oc.connected ? `connected${oc.version ? ` · v${oc.version}` : ""}` : "not connected"), h("span", { style: { flex: 1 } }), h("button", { class: "icon-btn", title: "Refresh", "aria-label": "Refresh", onclick: () => (refreshOcStatus(), loadModels(true), renderPanel()) }, icon("refresh"))),
     h("div", { class: "mono" }, `${oc.baseUrl || S.settings.agents.opencode.baseUrl}${oc.connected ? ` · live events ${oc.events ? "on" : "off (polling)"}` : ""}`),
-    !oc.connected ? h("div", { class: "mono", style: { whiteSpace: "normal" } }, oc.error || "Start OpenCode's server: opencode serve --port 4096") : null,
+    !oc.connected ? h("div", { class: "mono", style: { whiteSpace: "normal" } }, oc.error || "OpenCode isn't running.") : null,
     !oc.connected
       ? h(
           "div",
@@ -2136,8 +2139,8 @@ async function renderSessions() {
   try {
     projects = (await get("/api/opencode/projects")) || [];
   } catch {}
-  const chatDir = S.settings.agents.opencode.chatDirectory;
-  const dirs = [...new Set([S.panelDir, S.settings.agents.opencode.directory, ...projects.map((p) => p.worktree)].filter((d) => d && d !== chatDir && d !== "/"))];
+  // Older OpenChat versions chatted inside ~/.openchat/chat-workspace: not a real project.
+  const dirs = [...new Set([S.panelDir, S.settings.agents.opencode.directory, ...projects.map((p) => p.worktree)].filter((d) => d && d !== "/" && !/[\\/]\.openchat[\\/]chat-workspace/.test(d)))];
   if (S.panelDir === null) S.panelDir = S.settings.agents.opencode.directory || "";
   fill(dirSel, h("option", { value: "" }, "OpenCode's current folder"), ...dirs.map((d) => h("option", { value: d, selected: d === S.panelDir }, d)));
   dirSel.onchange = () => {

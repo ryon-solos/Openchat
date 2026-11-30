@@ -130,7 +130,7 @@ export class TaskService {
       if (!st.connected && (await adapter.ensureRunning?.())) st = await adapter.status();
       if (!st.connected)
         throw new Error(
-          `OpenCode is not reachable at ${st.baseUrl}.${adapter.lastStartError ? ` OpenChat tried to start it: ${adapter.lastStartError}` : ""} Start it from Settings → Coding helper (or run \`opencode serve\`), then press Retry.`,
+          `OpenCode is not reachable at ${st.baseUrl}.${adapter.lastStartError ? ` OpenChat tried to start it: ${adapter.lastStartError}` : ""} Start it from Settings → Coding helper, then press Retry.`,
         );
       if (!task.sessionId) {
         const session = await adapter.createSession({
@@ -199,8 +199,10 @@ export class TaskService {
   async replyQuestion(id, requestId, answers) {
     const task = this.get(id);
     const adapter = this.registry.get(task.agentId);
-    if (answers === null) await adapter.rejectQuestion({ requestId, directory: task.directory || undefined });
-    else await adapter.replyQuestion({ requestId, answers, directory: task.directory || undefined });
+    const question = task.pendingQuestions.find((q) => q.id === requestId);
+    const where = { requestId, directory: task.directory || undefined, sessionId: task.sessionId };
+    if (answers === null) await adapter.rejectQuestion(where);
+    else await adapter.replyQuestion({ ...where, answers, question });
     task.pendingQuestions = task.pendingQuestions.filter((q) => q.id !== requestId);
     if (!task.pendingPermissions.length && !task.pendingQuestions.length && task.status === "waiting_input") task.status = "running";
     return this.#save(task);
@@ -270,7 +272,7 @@ export class TaskService {
         break;
       case "question":
         task.pendingQuestions = task.pendingQuestions.filter((q) => q.id !== e.request.id);
-        task.pendingQuestions.push({ id: e.request.id, questions: e.request.questions || [] });
+        task.pendingQuestions.push({ id: e.request.id, questions: e.request.questions || [], form: !!e.request.form });
         task.status = "waiting_input";
         await this.#save(task);
         break;

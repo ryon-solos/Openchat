@@ -142,13 +142,17 @@ export class ModelCatalog {
 
   async resolve(selected) {
     const settings = this.getSettings();
-    const { defaultModel } = await this.list({ check: false });
-    let sel = selected || settings.model.selected || defaultModel;
+    const { defaultModel, models } = await this.list({ check: false });
+    // A saved default that turned out not to work with the key falls back to
+    // one that does; a model picked for this chat is used as asked.
+    let fallbackDefault = settings.model.selected;
+    if (fallbackDefault && models.find((m) => m.id === fallbackDefault)?.status === "unavailable") fallbackDefault = "";
+    let sel = selected || fallbackDefault || defaultModel;
     let parsed = parseSelection(sel);
     // A chat that used a provider that was removed falls back to the default.
     if (parsed?.kind === "api" && !settings.connections.some((c) => c.id === parsed.connectionId && c.enabled)) parsed = null;
     if (!parsed) {
-      sel = settings.model.selected && parseSelection(settings.model.selected) ? settings.model.selected : defaultModel;
+      sel = fallbackDefault && parseSelection(fallbackDefault) ? fallbackDefault : defaultModel;
       parsed = parseSelection(sel);
     }
     if (parsed.kind === "api") {
