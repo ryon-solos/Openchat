@@ -122,23 +122,14 @@ async function doctor() {
   } catch {}
   console.log(`${ok(appUp)} OpenChat app at ${appUrl()}${appUp ? "" : "  (start it: node bin/openchat.js start)"}`);
   const settings = JSON.parse(readFileSyncSafe(path.join(dataDir(), "settings.json")) || "{}");
-  const ocUrl = settings?.agents?.opencode?.baseUrl || "http://127.0.0.1:4096";
-  let ocUp = false;
-  let ocVersion = "";
-  try {
-    const r = await fetch(`${ocUrl}/global/health`, { signal: AbortSignal.timeout(2000) });
-    if (r.ok) {
-      ocUp = true;
-      ocVersion = (await r.json()).version || "";
-    } else if (r.status === 401) {
-      ocUp = true;
-      ocVersion = "(password protected)";
-    }
-  } catch {}
-  console.log(`${ok(ocUp)} OpenCode server at ${ocUrl} ${ocVersion}${ocUp ? "" : "  (start it: opencode serve --port 4096)"}`);
+  const { OpenCodeAdapter } = await import("../src/server/agents/opencode.js");
+  const { normalizeSettings } = await import("../src/server/settings.js");
+  const ocCfg = normalizeSettings(settings).agents.opencode;
+  const st = await new OpenCodeAdapter(() => ({ ...ocCfg, enabled: false })).status();
+  console.log(`${ok(st.connected)} OpenCode ${st.connected ? `${st.version || ""} at ${st.url} (${st.protocol === "v2" ? "2.x background service" : "1.x server"})` : `not reachable: ${st.error}`}`);
   console.log(`     Data directory: ${dataDir()}`);
-  console.log("\nAdd this to opencode.json (global: ~/.config/opencode/opencode.json) to give OpenCode the OpenChat tools:\n");
-  console.log(JSON.stringify(mcpConfigSnippet(), null, 2));
+  console.log("\nOpenCode gets the OpenChat tools from this entry in ~/.config/opencode/opencode.json (\"node bin/openchat.js setup\" adds it for you):\n");
+  console.log(JSON.stringify(mcpConfigSnippet(st.protocol === "v1" ? 1 : 2), null, 2));
 }
 
 switch (cmd) {

@@ -41,7 +41,8 @@ write your summaries and questions in plain words.
 - `src/server/projects.js`: projects (instructions, files, project-only memory, folder)
 - `src/server/agents/find-opencode.js`: locates the `opencode` binary for auto-start
 - `src/server/live.js` + `src/server/ws.js`: live voice (browser <-> OpenChat <-> Gemini Live)
-- `src/server/agents/`: coding-agent adapters. `opencode.js` is the OpenCode adapter; add
+- `src/server/agents/`: coding-agent adapters. `opencode.js` is the OpenCode adapter (1.x and
+  2.x; `opencode-v2.js` finds the 2.x service and translates its API); add
   new agents by implementing the contract in `registry.js` and flipping `available: true`
 - `src/mcp/server.js`: the stdio MCP server (hand-written JSON-RPC, no SDK)
 - `public/`: the web UI (plain ES modules, no build step); `public/js/live.js` and

@@ -11,7 +11,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn, execFileSync } from "node:child_process";
+import { spawn, execFile, execFileSync } from "node:child_process";
 import { ROOT, appUrl, dataDir } from "./server/paths.js";
 // Older versions added a tool-less "openchat" chat agent to OpenCode; setup now removes it.
 const OLD_CHAT_AGENT = "openchat";
@@ -29,11 +29,9 @@ export function opencodeConfigDir() {
 
 export function opencodeConfigFile() {
   const dir = opencodeConfigDir();
-  for (const name of ["opencode.json", "opencode.jsonc"]) {
-    const f = path.join(dir, name);
-    if (fs.existsSync(f)) return f;
-  }
-  return path.join(dir, "opencode.json");
+  // OpenCode 2.x reads the last of these that exists, so OpenChat edits that one.
+  const found = ["config.json", "opencode.json", "opencode.jsonc"].map((n) => path.join(dir, n)).filter((f) => fs.existsSync(f));
+  return found.at(-1) || path.join(dir, "opencode.json");
 }
 
 // JSON with comments and trailing commas -> JSON.
@@ -62,20 +60,49 @@ export function parseJsonc(text) {
   return JSON.parse(out.replace(/,(\s*[}\]])/g, "$1") || "{}");
 }
 
-export function mergeOpencodeConfig(cfg, { undo = false } = {}) {
+// OpenCode 1.x lists MCP servers under `mcp.<name>`; 2.x moved them to
+// `mcp.servers.<name>` (and has no `enabled` flag). Write the one the
+// installed version reads, and remove the other.
+export function mergeOpencodeConfig(cfg, { undo = false, major = 2 } = {}) {
   const next = structuredClone(cfg || {});
-  if (undo) {
-    if (next.mcp) delete next.mcp.openchat;
-    if (next.agent) delete next.agent[OLD_CHAT_AGENT];
-    return next;
-  }
+  const dropLegacy = () => {
+    if (next.mcp && typeof next.mcp === "object") {
+      delete next.mcp.openchat;
+      if (next.mcp.servers && typeof next.mcp.servers === "object") {
+        delete next.mcp.servers.openchat;
+        if (!Object.keys(next.mcp.servers).length) delete next.mcp.servers;
+      }
+      if (!Object.keys(next.mcp).length) delete next.mcp;
+    }
+    if (next.agent) {
+      delete next.agent[OLD_CHAT_AGENT];
+      if (!Object.keys(next.agent).length) delete next.agent;
+    }
+  };
+  dropLegacy();
+  if (undo) return next;
   next.$schema ||= "https://opencode.ai/config.json";
-  next.mcp = { ...(next.mcp || {}), openchat: { type: "local", command: [process.execPath, BIN, "mcp"], enabled: true } };
-  if (next.agent) {
-    delete next.agent[OLD_CHAT_AGENT];
-    if (!Object.keys(next.agent).length) delete next.agent;
+  const command = [process.execPath, BIN, "mcp"];
+  if (major >= 2) {
+    next.mcp = { ...(next.mcp || {}) };
+    next.mcp.servers = { ...(next.mcp.servers || {}), openchat: { type: "local", command } };
+  } else {
+    next.mcp = { ...(next.mcp || {}), openchat: { type: "local", command, enabled: true } };
   }
   return next;
+}
+
+// The installed OpenCode's major version (2 when unknown: the current release).
+export function opencodeMajor(bin) {
+  if (!bin) return 2;
+  try {
+    const winScript = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
+    const out = execFileSync(winScript ? `"${bin}"` : bin, ["--version"], { stdio: ["ignore", "pipe", "ignore"], timeout: 15000, shell: winScript, windowsHide: true }).toString();
+    const v = /(\d+)\.\d+\.\d+/.exec(out);
+    return v ? Number(v[1]) : 2;
+  } catch {
+    return 2;
+  }
 }
 
 const ICONS = path.join(ROOT, "public", "icons");
@@ -181,6 +208,48 @@ function writeLoginItems({ undo, dryRun }) {
   return touched;
 }
 
+// After an update (which only pulls new code), bring the install in line with
+// it: move OpenChat's entry in OpenCode's config to the layout the installed
+// OpenCode reads, and rewrite launchers that already exist (new icon, paths).
+// Only touches things setup created; never adds what the user removed.
+export async function refreshInstall({ log = () => {} } = {}) {
+  const changes = [];
+  const cfgFile = opencodeConfigFile();
+  try {
+    if (fs.existsSync(cfgFile)) {
+      const text = fs.readFileSync(cfgFile, "utf8");
+      const cfg = parseJsonc(text);
+      const registered = cfg?.mcp?.openchat || cfg?.mcp?.servers?.openchat;
+      if (registered) {
+        const bin = findOpencode();
+        const major = bin ? await new Promise((resolve) => {
+          const winScript = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
+          execFile(winScript ? `"${bin}"` : bin, ["--version"], { timeout: 15000, shell: winScript, windowsHide: true }, (err, out) => resolve(err ? 2 : Number(/(\d+)\.\d+\.\d+/.exec(String(out))?.[1] || 2)));
+        }) : 2;
+        const next = mergeOpencodeConfig(cfg, { major });
+        if (JSON.stringify(next) !== JSON.stringify(cfg)) {
+          fs.copyFileSync(cfgFile, `${cfgFile}.bak-${new Date().toISOString().replace(/[:.]/g, "-")}`);
+          fs.writeFileSync(cfgFile, JSON.stringify(next, null, 2) + "\n");
+          changes.push(`OpenCode config updated for OpenCode ${major}.x`);
+        }
+      }
+    }
+  } catch (err) {
+    log(`could not check OpenCode's config: ${err.message}`);
+  }
+  try {
+    const p = loginItemPaths();
+    const installed = [p.launcher, p.login, p.shortcut, p.app].filter(Boolean).some((f) => fs.existsSync(f));
+    if (installed) {
+      writeLoginItems({ undo: false, dryRun: false });
+      changes.push("launchers refreshed");
+    }
+  } catch (err) {
+    log(`could not refresh launchers: ${err.message}`);
+  }
+  return changes;
+}
+
 async function health() {
   try {
     const r = await fetch(`${appUrl()}/api/health`, { signal: AbortSignal.timeout(1500) });
@@ -253,13 +322,14 @@ export async function runSetup({ undo = false, dryRun = false, loginItem = true,
     let cfg = {};
     const exists = fs.existsSync(cfgFile);
     if (exists) cfg = parseJsonc(fs.readFileSync(cfgFile, "utf8"));
-    const next = mergeOpencodeConfig(cfg, { undo });
+    const major = undo ? 2 : opencodeMajor(opencode);
+    const next = mergeOpencodeConfig(cfg, { undo, major });
     if (!dryRun) {
       fs.mkdirSync(path.dirname(cfgFile), { recursive: true });
       if (exists) fs.copyFileSync(cfgFile, `${cfgFile}.bak-${new Date().toISOString().replace(/[:.]/g, "-")}`);
       fs.writeFileSync(cfgFile, JSON.stringify(next, null, 2) + "\n");
     }
-    step(undo ? "Removed OpenChat from OpenCode's config" : "Connected OpenChat to OpenCode (MCP server)", "ok", cfgFile + (exists && !dryRun ? " (backup saved next to it)" : ""));
+    step(undo ? "Removed OpenChat from OpenCode's config" : `Connected OpenChat to OpenCode ${major}.x (MCP server)`, "ok", cfgFile + (exists && !dryRun ? " (backup saved next to it)" : ""));
   } catch (err) {
     step("OpenCode config", "fail", `${cfgFile}: ${err.message}`);
   }

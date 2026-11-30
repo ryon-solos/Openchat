@@ -108,11 +108,20 @@ Duplicates are skipped. You can export your memories as a file too.
   OpenChat searches the web itself and hands the model the results. Answers show their
   sources as links.
 
-OpenCode is only the coding helper now: chat doesn't use OpenCode's models. OpenChat needs
-OpenCode's **server** (`opencode serve`, port 4096) for coding jobs, and starts it in the
-background when a job needs it (Settings → Coding helper → Start it automatically, on by
-default). It finds the `opencode` program even when your login PATH doesn't include it, and
-the server's output goes to `~/.openchat/opencode-serve.log`.
+OpenCode is only the coding helper now: chat doesn't use OpenCode's models. OpenChat works
+with both OpenCode generations and finds whichever is running by itself:
+
+- **OpenCode 2.x** runs a background service that writes its address and password to
+  `~/.local/state/opencode/service.json`. OpenChat reads that file, logs in, and uses the
+  2.x API (`/api/...`). If the service isn't running, Start (or auto-start) runs
+  `opencode service start`.
+- **OpenCode 1.x** uses `opencode serve` on port 4096 (or the address in Settings); Start
+  runs it in the background and logs to `~/.openchat/opencode-serve.log`.
+
+Auto-start is on by default (Settings → Coding helper). OpenChat finds the `opencode`
+program even when your login PATH doesn't include it. Setup registers the OpenChat tools in
+the config layout your OpenCode version reads (`mcp.servers` on 2.x, `mcp` on 1.x), and the
+first start after an update fixes that entry and your launchers automatically.
 
 ### Full control of OpenCode from chat
 - **Delegate:** ask in plain language (“have OpenCode fix the failing auth test”), flip the

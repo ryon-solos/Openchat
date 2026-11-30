@@ -1,18 +1,26 @@
-// OpenCode adapter: talks to an OpenCode server (`opencode serve`, default
-// http://127.0.0.1:4096) over its HTTP API. Endpoint shapes come from the
-// generated types in @opencode-ai/sdk (v2), not from guesswork.
+// OpenCode adapter. Works with both generations of OpenCode:
 //
+// - 1.x: `opencode serve` on http://127.0.0.1:4096 (configurable), routes like
+//   /session, /global/event, /global/health, optional basic auth.
+// - 2.x: a background service that writes its address and password to
+//   ~/.local/state/opencode/service.json; everything lives under /api, and it
+//   always wants basic auth (user "opencode"). See opencode-v2.js.
+//
+// The adapter finds whichever is running, and every method returns 1.x-shaped
+// data, so tasks.js, chat.js and the UI don't care which version answered.
 // Implements the coding-agent adapter contract documented in registry.js.
 import { EventEmitter } from "node:events";
-import { spawn } from "node:child_process";
+import { spawn, execFile } from "node:child_process";
 import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import { parseSSE } from "../sse.js";
 import { resolveOpencodeBinary } from "./find-opencode.js";
 import { dataDir } from "../paths.js";
+import * as V2 from "./opencode-v2.js";
 
 const START_TIMEOUT = Number(process.env.OPENCHAT_OPENCODE_START_TIMEOUT_MS || 60000);
+export const DEFAULT_BASE_URL = "http://127.0.0.1:4096";
 
 export class OpenCodeError extends Error {
   constructor(message, status, body) {
@@ -20,6 +28,33 @@ export class OpenCodeError extends Error {
     this.status = status;
     this.body = body;
   }
+}
+
+const basic = (user, pass) => "Basic " + Buffer.from(`${user || "opencode"}:${pass}`).toString("base64");
+
+async function probe(url, auth, pathname, timeout = 3000) {
+  try {
+    const res = await fetch(new URL(pathname, url.replace(/\/+$/, "") + "/"), { headers: { accept: "application/json", ...(auth ? { authorization: auth } : {}) }, signal: AbortSignal.timeout(timeout) });
+    let body = null;
+    const text = await res.text().catch(() => "");
+    try {
+      body = JSON.parse(text);
+    } catch {}
+    return { status: res.status, body, json: body !== null };
+  } catch (err) {
+    return { status: 0, error: err.cause?.code || err.message };
+  }
+}
+
+// Run a short command (e.g. `opencode --version`) and return stdout.
+function run(bin, args, timeout = 15000) {
+  const winScript = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
+  return new Promise((resolve, reject) => {
+    execFile(winScript ? `"${bin}"` : bin, args, { timeout, shell: winScript, windowsHide: true, maxBuffer: 1 << 20 }, (err, stdout, stderr) => {
+      if (err) reject(Object.assign(err, { stderr: String(stderr || "") }));
+      else resolve(String(stdout || "").trim());
+    });
+  });
 }
 
 export class OpenCodeAdapter extends EventEmitter {
@@ -32,6 +67,7 @@ export class OpenCodeAdapter extends EventEmitter {
     this.getConfig = getConfig; // () => settings.agents.opencode
     this.stream = { connected: false, abort: null, retry: 0, timer: null, lastError: null };
     this.lastHealth = { connected: false, version: null, checkedAt: 0, error: null };
+    this.conn = null; // { proto: "v1" | "v2", baseUrl, auth, version, via }
     this.child = null;
   }
 
@@ -43,45 +79,97 @@ export class OpenCodeAdapter extends EventEmitter {
     return this.getConfig();
   }
 
-  headers(extra = {}) {
+  // ---------- finding the server ----------
+  // Tries, in order: the configured URL (if the user changed it), the 2.x
+  // service from its registration file, then the configured/default URL.
+  async #connect() {
     const c = this.cfg();
-    const h = { accept: "application/json", ...extra };
-    if (c.password) h.authorization = "Basic " + Buffer.from(`${c.username || "opencode"}:${c.password}`).toString("base64");
-    return h;
+    const configured = (c.baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, "");
+    const custom = configured !== DEFAULT_BASE_URL;
+    const userAuth = c.password ? basic(c.username, c.password) : null;
+    const reg = V2.readRegistration();
+    const tries = [];
+    if (custom) tries.push({ url: configured, auth: userAuth, via: "settings" });
+    if (reg) tries.push({ url: reg.url, auth: reg.password ? basic("opencode", reg.password) : userAuth, via: "service", version: reg.version });
+    if (!custom) tries.push({ url: configured, auth: userAuth, via: "settings" });
+
+    let lastError = null;
+    for (const t of tries) {
+      // 2.x: /api/info answers { version, pid }.
+      const info = await probe(t.url, t.auth, "/api/info");
+      if (info.status === 200 && info.json && typeof info.body?.version === "string") return { proto: "v2", baseUrl: t.url, auth: t.auth, version: info.body.version, via: t.via };
+      if (info.status === 401) {
+        lastError = t.via === "service"
+          ? `OpenCode is running at ${t.url} but refused OpenChat's login. Restart OpenCode (or run "opencode service restart") and try again.`
+          : `OpenCode at ${t.url} needs a password. Leave the server address empty in Settings → Coding helper so OpenChat finds it by itself, or enter its password.`;
+        continue;
+      }
+      // 1.x: /global/health, or /path on very old servers.
+      const health = await probe(t.url, t.auth, "/global/health");
+      if (health.status === 200 && health.json) return { proto: "v1", baseUrl: t.url, auth: t.auth, version: health.body?.version ?? null, via: t.via };
+      if (health.status === 401) {
+        lastError = `OpenCode at ${t.url} rejected the password (401). Check it in Settings → Coding helper.`;
+        continue;
+      }
+      if (health.status === 404 && (await probe(t.url, t.auth, "/path")).status === 200) return { proto: "v1", baseUrl: t.url, auth: t.auth, version: null, via: t.via };
+      if (info.status === 0 && health.status === 0) {
+        lastError ||= t.via === "service"
+          ? `OpenCode's background service isn't running (it was last at ${t.url}).`
+          : `Nothing is answering at ${t.url}. OpenCode's server isn't running.`;
+      } else if (!lastError) lastError = `Something at ${t.url} answered, but not like OpenCode (HTTP ${info.status || health.status}).`;
+    }
+    throw new OpenCodeError(lastError || "OpenCode isn't running.", 0);
   }
 
-  url(pathname, query = {}) {
-    const u = new URL(pathname, this.cfg().baseUrl.replace(/\/+$/, "") + "/");
-    for (const [k, v] of Object.entries(query)) if (v !== undefined && v !== null && v !== "") u.searchParams.set(k, String(v));
-    return u;
+  async #conn({ fresh = false } = {}) {
+    if (!fresh && this.conn && Date.now() - this.conn.at < 15000) return this.conn;
+    const prev = this.conn;
+    this.conn = { ...(await this.#connect()), at: Date.now() };
+    if (prev && (prev.baseUrl !== this.conn.baseUrl || prev.proto !== this.conn.proto)) this.restartEvents();
+    return this.conn;
   }
 
-  async req(method, pathname, { query, body, signal, timeout = 15000 } = {}) {
+  get proto() {
+    return this.conn?.proto || "v1";
+  }
+
+  async req(method, pathname, { query, body, signal, timeout = 15000, raw = false } = {}) {
+    let conn;
+    try {
+      conn = await this.#conn();
+    } catch (err) {
+      this.conn = null;
+      throw err;
+    }
+    const u = new URL(pathname.replace(/^\//, ""), conn.baseUrl + "/");
+    const add = (k, v) => {
+      if (v === undefined || v === null || v === "") return;
+      if (Array.isArray(v)) v.forEach((x) => add(k, x));
+      else if (typeof v === "object") for (const [ck, cv] of Object.entries(v)) add(`${k}[${ck}]`, cv);
+      else u.searchParams.append(k, String(v));
+    };
+    for (const [k, v] of Object.entries(query || {})) add(k, v);
     const ctrl = new AbortController();
     const timer = timeout ? setTimeout(() => ctrl.abort(new Error(`OpenCode request timed out after ${timeout}ms`)), timeout) : null;
     const onAbort = () => ctrl.abort(signal.reason);
     signal?.addEventListener("abort", onAbort, { once: true });
     let res;
     try {
-      res = await fetch(this.url(pathname, query), {
+      res = await fetch(u, {
         method,
-        headers: this.headers(body !== undefined ? { "content-type": "application/json" } : {}),
+        headers: { accept: "application/json", ...(conn.auth ? { authorization: conn.auth } : {}), ...(body !== undefined ? { "content-type": "application/json" } : {}) },
         body: body !== undefined ? JSON.stringify(body) : undefined,
         signal: ctrl.signal,
       });
     } catch (err) {
-      const code = err.cause?.code;
-      const reason = ctrl.signal.reason instanceof Error ? ctrl.signal.reason.message : code || err.message;
-      if (code === "ECONNREFUSED")
-        throw new OpenCodeError(
-          `Nothing is answering at ${this.cfg().baseUrl}. OpenCode's server isn't running there (the OpenCode terminal app alone doesn't open this port; it needs "opencode serve").`,
-          0,
-        );
-      throw new OpenCodeError(`Cannot reach OpenCode at ${this.cfg().baseUrl}: ${reason}`, 0);
+      this.conn = null; // look again next time
+      const reason = ctrl.signal.reason instanceof Error ? ctrl.signal.reason.message : err.cause?.code || err.message;
+      throw new OpenCodeError(err.cause?.code === "ECONNREFUSED" ? `OpenCode stopped answering at ${conn.baseUrl}.` : `Cannot reach OpenCode at ${conn.baseUrl}: ${reason}`, 0);
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
     }
+    if (raw && res.ok) return res;
     const text = await res.text();
     let data = null;
     if (text) {
@@ -92,32 +180,31 @@ export class OpenCodeAdapter extends EventEmitter {
       }
     }
     if (!res.ok) {
-      const msg = (data && (data.data?.message || data.message || data.error)) || res.statusText;
-      if (res.status === 401) throw new OpenCodeError("OpenCode rejected the credentials (401). Check the username/password in Settings → Coding helper.", 401, data);
+      const msg = (data && (data.data?.message || data.message || data.error?.message || data.error)) || res.statusText;
+      if (res.status === 401) {
+        this.conn = null;
+        throw new OpenCodeError("OpenCode refused OpenChat's login (401). Restart OpenCode and try again.", 401, data);
+      }
       throw new OpenCodeError(`OpenCode ${method} ${pathname} failed (${res.status}): ${typeof msg === "string" ? msg : JSON.stringify(msg)}`, res.status, data);
     }
+    // 2.x wraps most answers in { data }.
     return data;
   }
 
   // ---------- status ----------
   async status() {
     try {
-      let version = null;
-      try {
-        const h = await this.req("GET", "/global/health", { timeout: 4000 });
-        version = h?.version ?? null;
-      } catch (err) {
-        if (err.status !== 404) throw err;
-        await this.req("GET", "/path", { timeout: 4000 }); // older servers have no health route
-      }
-      this.lastHealth = { connected: true, version, checkedAt: Date.now(), error: null };
+      const conn = await this.#conn({ fresh: true });
+      this.lastHealth = { connected: true, version: conn.version, protocol: conn.proto, url: conn.baseUrl, via: conn.via, checkedAt: Date.now(), error: null };
+      if (!this.stream.connected && !this.stream.abort && this.cfg().enabled) this.startEvents();
     } catch (err) {
+      this.conn = null;
       this.lastHealth = { connected: false, version: null, checkedAt: Date.now(), error: err.message };
     }
     return {
       ...this.lastHealth,
       events: this.stream.connected,
-      baseUrl: this.cfg().baseUrl,
+      baseUrl: this.lastHealth.url || this.cfg().baseUrl,
       autoStart: this.cfg().autoStart !== false,
       starting: !!this.starting,
       startError: this.lastStartError || null,
@@ -125,40 +212,42 @@ export class OpenCodeAdapter extends EventEmitter {
   }
 
   // ---------- catalog ----------
-  async providers(directory) {
-    const data = await this.req("GET", "/config/providers", { query: { directory } });
-    return { providers: data?.providers ?? [], default: data?.default ?? {} };
-  }
-  agents(directory) {
+  async agents(directory) {
+    if ((await this.#conn()).proto === "v2") {
+      const r = await this.req("GET", "/api/agent", { query: { location: directory ? { directory } : undefined } });
+      return (r?.data || []).map(V2.agent);
+    }
     return this.req("GET", "/agent", { query: { directory } });
   }
-  projects() {
+  async projects() {
+    if ((await this.#conn()).proto === "v2") return ((await this.req("GET", "/api/project")) || []).map(V2.project);
     return this.req("GET", "/project");
-  }
-  commands(directory) {
-    return this.req("GET", "/command", { query: { directory } });
-  }
-  toolIds(directory) {
-    return this.req("GET", "/experimental/tool/ids", { query: { directory } });
-  }
-  getGlobalConfig() {
-    return this.req("GET", "/global/config");
-  }
-  patchGlobalConfig(patch) {
-    return this.req("PATCH", "/global/config", { body: patch });
   }
 
   // ---------- sessions ----------
-  listSessions({ directory, limit = 50, search } = {}) {
+  async listSessions({ directory, limit = 50, search } = {}) {
+    if ((await this.#conn()).proto === "v2") {
+      const r = await this.req("GET", "/api/session", { query: { directory, limit, search, order: "desc" } });
+      return (r?.data || []).filter((s) => !s.parentID).map(V2.session);
+    }
     return this.req("GET", "/session", { query: { directory, limit, search, roots: true } });
   }
-  getSession(id, directory) {
+  async getSession(id, directory) {
+    if ((await this.#conn()).proto === "v2") return V2.session((await this.req("GET", `/api/session/${encodeURIComponent(id)}`))?.data);
     return this.req("GET", `/session/${encodeURIComponent(id)}`, { query: { directory } });
   }
-  messages(id, { directory, limit } = {}) {
+  async messages(id, { directory, limit } = {}) {
+    if ((await this.#conn()).proto === "v2") {
+      const r = await this.req("GET", `/api/session/${encodeURIComponent(id)}/message`, { query: { order: "asc", limit: limit || 200 } });
+      return V2.messages(r?.data || []);
+    }
     return this.req("GET", `/session/${encodeURIComponent(id)}/message`, { query: { directory, limit } });
   }
-  createSession({ directory, title, permission, metadata, parentID } = {}) {
+  async createSession({ directory, title, permission, metadata, parentID } = {}) {
+    if ((await this.#conn()).proto === "v2") {
+      const body = { title, metadata, parentID, location: directory ? { directory } : undefined, permissions: V2.v1Rules(permission) };
+      return V2.session((await this.req("POST", "/api/session", { body }))?.data);
+    }
     const body = {};
     if (title) body.title = title;
     if (permission) body.permission = permission;
@@ -166,68 +255,92 @@ export class OpenCodeAdapter extends EventEmitter {
     if (parentID) body.parentID = parentID;
     return this.req("POST", "/session", { query: { directory }, body });
   }
-  updateSession(id, patch, directory) {
-    return this.req("PATCH", `/session/${encodeURIComponent(id)}`, { query: { directory }, body: patch });
-  }
-  deleteSession(id, directory) {
+  async deleteSession(id, directory) {
+    if ((await this.#conn()).proto === "v2") return this.req("DELETE", `/api/session/${encodeURIComponent(id)}`);
     return this.req("DELETE", `/session/${encodeURIComponent(id)}`, { query: { directory } });
   }
-  // Blocking prompt: resolves with { info, parts } when the assistant finishes.
-  prompt(id, body, { directory, signal, timeout = 0 } = {}) {
-    return this.req("POST", `/session/${encodeURIComponent(id)}/message`, { query: { directory }, body, signal, timeout });
-  }
   // Fire-and-forget prompt: progress arrives on the event stream.
-  promptAsync(id, body, { directory } = {}) {
+  // body: 1.x shape { parts: [{ type: "text", text }], agent?, model?: { providerID, modelID } }
+  async promptAsync(id, body, { directory } = {}) {
+    if ((await this.#conn()).proto === "v2") {
+      const sid = encodeURIComponent(id);
+      if (body.agent) await this.req("POST", `/api/session/${sid}/agent`, { body: { agent: body.agent } });
+      if (body.model?.providerID && body.model?.modelID) await this.req("POST", `/api/session/${sid}/model`, { body: { model: { providerID: body.model.providerID, id: body.model.modelID } } });
+      const text = (body.parts || []).filter((p) => p.type === "text").map((p) => p.text).join("\n\n");
+      return this.req("POST", `/api/session/${sid}/prompt`, { body: { text, delivery: "queue" } });
+    }
     return this.req("POST", `/session/${encodeURIComponent(id)}/prompt_async`, { query: { directory }, body });
   }
-  abort(id, directory) {
+  async abort(id, directory) {
+    if ((await this.#conn()).proto === "v2") return this.req("POST", `/api/session/${encodeURIComponent(id)}/interrupt`);
     return this.req("POST", `/session/${encodeURIComponent(id)}/abort`, { query: { directory } });
   }
-  diff(id, directory) {
+  async diff(id, directory) {
+    if ((await this.#conn()).proto === "v2") return (await this.req("GET", `/api/session/${encodeURIComponent(id)}/diff`))?.data || [];
     return this.req("GET", `/session/${encodeURIComponent(id)}/diff`, { query: { directory } });
   }
-  todo(id, directory) {
-    return this.req("GET", `/session/${encodeURIComponent(id)}/todo`, { query: { directory } });
-  }
-  sessionStatus(directory) {
+  // { [sessionId]: { type: "busy" | "idle" | "retry" } }
+  async sessionStatus(directory) {
+    if ((await this.#conn()).proto === "v2") {
+      const active = (await this.req("GET", "/api/session/active"))?.data || {};
+      return Object.fromEntries(Object.keys(active).map((id) => [id, { type: "busy" }]));
+    }
     return this.req("GET", "/session/status", { query: { directory } });
   }
   async replyPermission({ requestId, sessionId, reply, message, directory }) {
+    if ((await this.#conn()).proto === "v2")
+      return this.req("POST", `/api/session/${encodeURIComponent(sessionId)}/permission/${encodeURIComponent(requestId)}/reply`, { body: { decision: reply, message } });
     try {
       return await this.req("POST", `/permission/${encodeURIComponent(requestId)}/reply`, { query: { directory }, body: { reply, message } });
     } catch (err) {
       if (err.status !== 404 || !sessionId) throw err;
       // Older servers: per-session permission route.
-      return this.req("POST", `/session/${encodeURIComponent(sessionId)}/permissions/${encodeURIComponent(requestId)}`, {
-        query: { directory },
-        body: { response: reply },
-      });
+      return this.req("POST", `/session/${encodeURIComponent(sessionId)}/permissions/${encodeURIComponent(requestId)}`, { query: { directory }, body: { response: reply } });
     }
   }
-  replyQuestion({ requestId, answers, directory }) {
+  // question: the pending question as stored on the task (2.x forms need its field keys).
+  async replyQuestion({ requestId, answers, directory, sessionId, question }) {
+    if ((await this.#conn()).proto === "v2")
+      return this.req("POST", `/api/session/${encodeURIComponent(sessionId)}/form/${encodeURIComponent(requestId)}/reply`, { body: { answer: V2.formAnswer(question || { questions: [] }, answers) } });
     return this.req("POST", `/question/${encodeURIComponent(requestId)}/reply`, { query: { directory }, body: { answers } });
   }
-  rejectQuestion({ requestId, directory }) {
+  async rejectQuestion({ requestId, directory, sessionId }) {
+    if ((await this.#conn()).proto === "v2") return this.req("DELETE", `/api/session/${encodeURIComponent(sessionId)}/form/${encodeURIComponent(requestId)}`);
     return this.req("POST", `/question/${encodeURIComponent(requestId)}/reject`, { query: { directory } });
   }
-  findFiles({ query, directory }) {
+  async findFiles({ query, directory }) {
+    if ((await this.#conn()).proto === "v2") {
+      const r = await this.req("GET", "/api/fs/find", { query: { query, limit: 100, location: directory ? { directory } : undefined } });
+      return (r?.data || []).map((e) => e.path);
+    }
     return this.req("GET", "/find/file", { query: { query, directory } });
   }
-  findText({ pattern, directory }) {
+  async findText({ pattern, directory }) {
+    if ((await this.#conn()).proto === "v2") throw new OpenCodeError("Text search isn't available in this OpenCode version; search for files by name instead.", 400);
     return this.req("GET", "/find", { query: { pattern, directory } });
   }
-  readFile({ path, directory }) {
-    return this.req("GET", "/file/content", { query: { path, directory } });
+  async readFile({ path: p, directory }) {
+    if ((await this.#conn()).proto === "v2") {
+      const res = await this.req("GET", `/api/fs/read/${String(p).split("/").map(encodeURIComponent).join("/")}`, { query: { location: directory ? { directory } : undefined }, raw: true });
+      return { content: await res.text() };
+    }
+    return this.req("GET", "/file/content", { query: { path: p, directory } });
   }
 
-  // ---------- event stream (/global/event) ----------
+  // ---------- event stream ----------
   startEvents() {
     if (this.stream.abort || !this.cfg().enabled) return;
     const ctrl = new AbortController();
     this.stream.abort = ctrl;
     (async () => {
       try {
-        const res = await fetch(this.url("/global/event"), { headers: this.headers({ accept: "text/event-stream" }), signal: ctrl.signal });
+        const conn = await this.#conn();
+        const v2 = conn.proto === "v2";
+        const translate = v2 ? V2.createEventTranslator() : null;
+        const res = await fetch(new URL(v2 ? "api/event" : "global/event", conn.baseUrl + "/"), {
+          headers: { accept: "text/event-stream", ...(conn.auth ? { authorization: conn.auth } : {}) },
+          signal: ctrl.signal,
+        });
         if (!res.ok || !res.body) throw new Error(`event stream HTTP ${res.status}`);
         this.stream.connected = true;
         this.stream.retry = 0;
@@ -240,6 +353,10 @@ export class OpenCodeAdapter extends EventEmitter {
           } catch {
             continue;
           }
+          if (v2) {
+            for (const e of translate(data)) this.emit("agent-event", e);
+            continue;
+          }
           const payload = data?.payload && data.payload.type ? data.payload : data;
           if (payload?.type) this.#dispatch(payload, data?.directory);
         }
@@ -250,10 +367,11 @@ export class OpenCodeAdapter extends EventEmitter {
       } finally {
         const wasConnected = this.stream.connected;
         this.stream.connected = false;
-        this.stream.abort = null;
+        if (this.stream.abort === ctrl) this.stream.abort = null;
         if (wasConnected) this.emit("stream", { connected: false });
         if (!ctrl.signal.aborted && this.cfg().enabled) {
           const delay = Math.min(30000, 1000 * 2 ** this.stream.retry++);
+          clearTimeout(this.stream.timer);
           this.stream.timer = setTimeout(() => this.startEvents(), delay);
           this.stream.timer.unref?.();
         }
@@ -273,7 +391,7 @@ export class OpenCodeAdapter extends EventEmitter {
     this.startEvents();
   }
 
-  // Normalise OpenCode bus events into the adapter's event vocabulary.
+  // 1.x bus events -> the adapter's event vocabulary.
   #dispatch(e, directory) {
     const p = e.properties || {};
     const base = { directory, raw: e };
@@ -316,10 +434,7 @@ export class OpenCodeAdapter extends EventEmitter {
     }
   }
 
-  // ---------- starting a local server ----------
-  // Starts `opencode serve` when nothing answers at the configured URL. Note
-  // that the OpenCode terminal app (`opencode` without `serve`) does NOT listen
-  // on port 4096, so "OpenCode is open" does not mean its server is reachable.
+  // ---------- starting OpenCode ----------
   async startServer() {
     if (this.starting) return this.starting;
     this.starting = this.#startServer().finally(() => {
@@ -328,8 +443,8 @@ export class OpenCodeAdapter extends EventEmitter {
     return this.starting;
   }
 
-  // Called when a request finds nothing listening: starts the server if the
-  // user allows it, at most once every 30 s.
+  // Called when a request finds nothing listening: starts OpenCode if the user
+  // allows it, at most once every 30 s.
   async ensureRunning() {
     const c = this.cfg();
     if (!c.enabled || c.autoStart === false) return false;
@@ -345,25 +460,59 @@ export class OpenCodeAdapter extends EventEmitter {
   }
 
   async #startServer() {
-    const c = this.cfg();
     if ((await this.status()).connected) return { started: false, reason: "already running" };
     this.lastStartAttempt = Date.now();
+    const c = this.cfg();
+    const bin = resolveOpencodeBinary(c.binary);
+    let version = null;
+    try {
+      version = (await run(bin, ["--version"], 15000)).match(/\d+\.\d+\.\d+/)?.[0] || null;
+    } catch (err) {
+      if (err.code === "ENOENT")
+        throw new OpenCodeError(`OpenCode isn't installed, or OpenChat can't find it ("${bin}"). Install it from opencode.ai, or set where it is installed in Settings → Coding helper.`, 0);
+    }
+    const major = version ? Number(version.split(".")[0]) : null;
+    try {
+      // 2.x (or unknown): ask OpenCode to start its background service; it
+      // registers its address and password, which #connect reads.
+      if (major === null || major >= 2) {
+        try {
+          await run(bin, ["service", "start"], START_TIMEOUT);
+          const st = await this.status();
+          if (st.connected) {
+            this.lastStartError = null;
+            this.restartEvents();
+            return { started: true, binary: bin, version: st.version, protocol: "v2" };
+          }
+          if (major !== null) throw new OpenCodeError(`OpenCode's background service started but OpenChat can't reach it: ${st.error}`, 0);
+        } catch (err) {
+          if (major !== null) throw err instanceof OpenCodeError ? err : new OpenCodeError(`"opencode service start" failed: ${(err.stderr || err.message).trim().split("\n").slice(-3).join(" ")}`, 0);
+          // unknown version and no `service` command: fall through to 1.x
+        }
+      }
+      return await this.#startV1(bin);
+    } finally {
+      this.conn = null;
+    }
+  }
+
+  // 1.x: run `opencode serve` on the configured port, detached, logging to a file.
+  async #startV1(bin) {
+    const c = this.cfg();
     let u;
     try {
-      u = new URL(c.baseUrl);
+      u = new URL(c.baseUrl || DEFAULT_BASE_URL);
     } catch {
       throw new OpenCodeError(`The OpenCode server URL "${c.baseUrl}" is not valid.`, 0);
     }
     if (!["127.0.0.1", "localhost", "::1", "[::1]"].includes(u.hostname))
       throw new OpenCodeError(`OpenChat can only start OpenCode on this computer, but the server URL points to ${u.hostname}. Start it there yourself.`, 0);
-    const bin = resolveOpencodeBinary(c.binary);
     const args = ["serve", "--port", String(u.port || 4096), "--hostname", u.hostname.replace(/^\[|\]$/g, "")];
     const env = { ...process.env };
     if (c.password) {
       env.OPENCODE_SERVER_PASSWORD = c.password;
       if (c.username) env.OPENCODE_SERVER_USERNAME = c.username;
     }
-    // Log to a file (not a pipe) so the server keeps running after OpenChat exits.
     const logFile = path.join(dataDir(), "opencode-serve.log");
     let logFd = "ignore";
     try {
@@ -401,15 +550,14 @@ export class OpenCodeAdapter extends EventEmitter {
       const err = await Promise.race([spawnError, new Promise((r) => setTimeout(() => r(null), 500))]);
       if (err)
         throw new OpenCodeError(
-          err.code === "ENOENT"
-            ? `OpenCode isn't installed, or OpenChat can't find it ("${bin}"). Install it from opencode.ai, or set its full path in Settings → Coding helper.`
-            : `Could not start OpenCode ("${bin}"): ${err.message}`,
+          err.code === "ENOENT" ? `OpenCode isn't installed, or OpenChat can't find it ("${bin}"). Install it from opencode.ai, or set where it is installed in Settings → Coding helper.` : `Could not start OpenCode ("${bin}"): ${err.message}`,
           0,
         );
+      this.conn = null;
       if ((await this.status()).connected) {
         this.restartEvents();
         this.lastStartError = null;
-        return { started: true, pid: child.pid, binary: bin };
+        return { started: true, pid: child.pid, binary: bin, protocol: "v1" };
       }
       if (exited !== null) {
         const log = tail();

@@ -157,7 +157,7 @@ export function defaultSettings() {
         directory: "", // project folder for delegated tasks; empty = OpenCode server's own cwd
         agent: "build",
         model: "", // "<providerID>/<modelID>" for delegated tasks; empty = OpenCode default
-        autoStart: true, // start `opencode serve` whenever OpenChat needs it and nothing answers
+        autoStart: true, // start OpenCode (2.x service or 1.x serve) whenever OpenChat needs it and nothing answers
         binary: "opencode",
       },
     },

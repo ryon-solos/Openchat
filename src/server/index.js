@@ -36,17 +36,14 @@ const MIME = {
   ".icns": "image/icns",
 };
 
-export function mcpConfigSnippet() {
+// The opencode.json entry that gives OpenCode the OpenChat tools. OpenCode 2.x
+// (current) lists MCP servers under mcp.servers; 1.x used mcp.<name>.
+export function mcpConfigSnippet(major = 2) {
   const bin = path.join(ROOT, "bin", "openchat.js");
+  const server = { type: "local", command: [process.execPath, bin, "mcp"] };
   return {
     $schema: "https://opencode.ai/config.json",
-    mcp: {
-      openchat: {
-        type: "local",
-        command: [process.execPath, bin, "mcp"],
-        enabled: true,
-      },
-    },
+    mcp: major >= 2 ? { servers: { openchat: server } } : { openchat: { ...server, enabled: true } },
   };
 }
 
@@ -104,6 +101,15 @@ export async function createApp({ port = appPort(), home = dataDir() } = {}) {
       return changes;
     })().finally(() => (repairing = null));
     return repairing;
+  }
+
+  async function refreshInstallIfUpdated() {
+    const doc = await store.getDoc("install.json", {});
+    if (doc.version === version) return;
+    const { refreshInstall } = await import("../setup.js");
+    const changes = await refreshInstall({ log: (m) => console.error(`[openchat] ${m}`) });
+    if (changes.length) console.log(`[openchat] after update to ${version}: ${changes.join("; ")}`);
+    await store.setDoc("install.json", { version, refreshedAt: Date.now(), changes });
   }
 
   async function saveSettings(next) {
@@ -575,6 +581,8 @@ export async function createApp({ port = appPort(), home = dataDir() } = {}) {
     if (settings.agents.opencode.enabled) {
       oc.startEvents();
       setTimeout(() => repairLocalConnections({ force: true }).catch(() => {}), 1500).unref?.();
+      // First start after an update: fix the parts of the install the update can't touch.
+      if (!process.env.OPENCHAT_NO_REFRESH_INSTALL) setTimeout(() => refreshInstallIfUpdated().catch(() => {}), 3000).unref?.();
       if (settings.agents.opencode.autoStart) oc.startServer().catch((e) => console.error(`[openchat] auto-start OpenCode failed: ${e.message}`));
       else oc.status().catch(() => {});
     }
