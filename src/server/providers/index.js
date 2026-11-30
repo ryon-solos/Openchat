@@ -1,18 +1,25 @@
-// Model catalog + routing between OpenCode-provided models and API-key connections.
+// Model catalog and routing. Chat runs on Google AI Studio (Gemini, built in and
+// the default) or on any provider the user added a key for. OpenCode is only
+// the coding helper; chat does not use its models.
 import { streamOpenAI, listOpenAIModels } from "./openai.js";
 import { streamAnthropic, listAnthropicModels } from "./anthropic.js";
+import { streamGemini, listGeminiModels } from "./gemini.js";
+import { API_PRESETS, GEMINI_ID, GEMINI_DEFAULT_MODEL, GEMINI_MODELS } from "../settings.js";
 
-// "opencode:<providerID>/<modelID>"  or  "api:<connectionId>/<model>"
+// "gemini/<model>"  or  "api:<connectionId>/<model>"
 export function parseSelection(sel) {
   if (typeof sel !== "string") return null;
-  const m = /^(opencode|api):([^/]+)\/(.+)$/.exec(sel);
-  if (!m) return null;
-  return m[1] === "opencode" ? { kind: "opencode", providerID: m[2], modelID: m[3] } : { kind: "api", connectionId: m[2], model: m[3] };
+  let m = /^gemini\/(.+)$/.exec(sel);
+  if (m) return { kind: "gemini", model: m[1] };
+  m = /^api:([^/]+)\/(.+)$/.exec(sel);
+  return m ? { kind: "api", connectionId: m[1], model: m[2] } : null;
 }
 
+const prettyGemini = (id) =>
+  ({ "gemini-flash-latest": "Gemini Flash (latest)", "gemini-pro-latest": "Gemini Pro (latest)", "gemini-flash-lite-latest": "Gemini Flash-Lite (latest)" })[id] || id;
+
 export class ModelCatalog {
-  constructor({ registry, getSettings }) {
-    this.registry = registry;
+  constructor({ getSettings }) {
     this.getSettings = getSettings;
     this.cache = { at: 0, data: null };
   }
@@ -26,85 +33,68 @@ export class ModelCatalog {
     const settings = this.getSettings();
     const models = [];
     const errors = [];
-    let opencodeDefault = null;
-    if (settings.agents.opencode.enabled) {
+    const hasGemini = !!settings.live.apiKey;
+    // Built-in Gemini: the curated aliases, anything added by hand, and (when
+    // Google answers) the other text models this key can use.
+    const gem = new Map();
+    for (const id of [...GEMINI_MODELS, ...(settings.model.geminiModels || [])]) gem.set(id, prettyGemini(id));
+    if (hasGemini) {
       try {
-        const oc = this.registry.opencode;
-        let res;
-        try {
-          res = await oc.providers(settings.agents.opencode.chatDirectory);
-        } catch (err) {
-          // Nothing listening: start `opencode serve` (if allowed) and try once more.
-          if (err.status !== 0 || !(await oc.ensureRunning())) throw err;
-          res = await oc.providers(settings.agents.opencode.chatDirectory);
-        }
-        const { providers, default: defaults } = res;
-        for (const p of providers) {
-          for (const m of Object.values(p.models || {})) {
-            if (m.status === "deprecated") continue;
-            models.push({
-              id: `opencode:${p.id}/${m.id}`,
-              name: m.name || m.id,
-              group: `OpenCode · ${p.name || p.id}`,
-              source: "opencode",
-              vision: !!(m.capabilities?.input?.image ?? m.modalities?.input?.includes?.("image")),
-              reasoning: !!(m.capabilities?.reasoning ?? m.reasoning),
-              context: m.limit?.context,
-            });
-          }
-        }
-        for (const [pid, mid] of Object.entries(defaults || {})) {
-          if (models.some((x) => x.id === `opencode:${pid}/${mid}`)) {
-            opencodeDefault = `opencode:${pid}/${mid}`;
-            break;
-          }
-        }
-      } catch (err) {
-        const extra = this.registry.opencode.lastStartError && err.status === 0 ? ` Tried to start it: ${this.registry.opencode.lastStartError}` : "";
-        errors.push({ source: "opencode", error: err.message + extra, unreachable: err.status === 0, status: err.status });
-      }
+        for (const m of await listGeminiModels(settings.live.apiKey)) if (!gem.has(m.id)) gem.set(m.id, m.name);
+      } catch {}
+    }
+    for (const [id, name] of gem) {
+      models.push({ id: `${GEMINI_ID}/${id}`, name, group: "Google AI Studio", source: "gemini", vision: true, search: true, ready: hasGemini });
     }
     for (const c of settings.connections) {
       if (!c.enabled) continue;
+      const preset = API_PRESETS[c.preset] || {};
       for (const id of c.models) {
-        models.push({ id: `api:${c.id}/${id}`, name: id, group: `API · ${c.name}`, source: "api", vision: true });
+        models.push({ id: `api:${c.id}/${id}`, name: id, group: c.name, source: "api", vision: true, search: true, ready: !!c.apiKey || !!preset.local, local: !!preset.local });
       }
     }
-    const data = { models, errors, opencodeDefault };
+    if (!hasGemini) errors.push({ source: "gemini", error: "Google AI Studio isn't connected yet: add your free key in Settings → Models." });
+    const data = { models, errors, defaultModel: `${GEMINI_ID}/${GEMINI_DEFAULT_MODEL}` };
     this.cache = { at: Date.now(), data };
     return data;
   }
 
   async resolve(selected) {
     const settings = this.getSettings();
-    const { models, opencodeDefault, errors } = await this.list();
-    let sel = selected || settings.model.selected;
-    if (!sel || !models.some((m) => m.id === sel)) {
-      // An explicit pick that is merely missing from the catalog (e.g. OpenCode
-      // temporarily down) still routes; an empty pick falls back to a default.
-      if (!sel || !parseSelection(sel)) sel = opencodeDefault || models[0]?.id;
-    }
-    const parsed = parseSelection(sel);
+    const { defaultModel } = await this.list();
+    let sel = selected || settings.model.selected || defaultModel;
+    let parsed = parseSelection(sel);
+    // A chat that used a provider that was removed falls back to the default.
+    if (parsed?.kind === "api" && !settings.connections.some((c) => c.id === parsed.connectionId && c.enabled)) parsed = null;
     if (!parsed) {
-      throw Object.assign(
-        new Error(
-          `No chat model available.${errors.length ? ` ${errors.map((e) => e.error).join(" ")}` : ""} Start OpenCode from Settings → Coding helper, or add an API key in Settings → Models & API keys.`,
-        ),
-        { status: 400 },
-      );
+      sel = settings.model.selected && parseSelection(settings.model.selected) ? settings.model.selected : defaultModel;
+      parsed = parseSelection(sel);
     }
     if (parsed.kind === "api") {
       const connection = settings.connections.find((c) => c.id === parsed.connectionId);
-      if (!connection) throw Object.assign(new Error(`API connection "${parsed.connectionId}" no longer exists.`), { status: 400 });
+      if (!connection) throw Object.assign(new Error(`The provider for this model was removed. Pick another model.`), { status: 400 });
       parsed.connection = connection;
+    } else if (!settings.live.apiKey) {
+      throw Object.assign(new Error("No AI is connected yet. Add your free Google AI Studio key in Settings → Models (or add another provider)."), { status: 400 });
     }
     parsed.id = sel;
     return parsed;
   }
 }
 
-export function streamApi(args) {
-  return args.connection.kind === "anthropic" ? streamAnthropic(args) : streamOpenAI(args);
+// One streaming entry point for every provider.
+export function streamModel({ resolved, settings, webSearch, ...args }) {
+  if (resolved.kind === "gemini") return streamGemini({ apiKey: settings.live.apiKey, model: resolved.model, webSearch, ...args });
+  const connection = resolved.connection;
+  const nativeSearch = webSearch && API_PRESETS[connection.preset]?.search;
+  if (connection.kind === "anthropic") return streamAnthropic({ connection, model: resolved.model, webSearch: nativeSearch === "native", ...args });
+  return streamOpenAI({ connection, model: resolved.model, webSearch: nativeSearch === "openrouter", ...args });
+}
+
+// Whether OpenChat must run the search itself for this model.
+export function needsOwnSearch(resolved) {
+  if (resolved.kind === "gemini") return false;
+  return !API_PRESETS[resolved.connection.preset]?.search;
 }
 
 export function listConnectionModels(connection) {

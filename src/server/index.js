@@ -12,7 +12,7 @@ import { Bus, attachSseClient } from "./events.js";
 import { normalizeSettings, publicSettings, applySettingsPatch, API_PRESETS, STYLE_PRESETS } from "./settings.js";
 import { AgentRegistry, AGENT_CATALOG } from "./agents/registry.js";
 import { ModelCatalog, listConnectionModels } from "./providers/index.js";
-import { CHAT_AGENT_CONFIG, CHAT_AGENT_NAME, resetAgentCache } from "./providers/opencode.js";
+import { detectLocalServers } from "./providers/local.js";
 import { TaskService } from "./tasks.js";
 import { MemoryService, parseMemoryImport } from "./memory.js";
 import { QuestionService } from "./questions.js";
@@ -54,12 +54,10 @@ export async function createApp({ port = appPort(), home = dataDir() } = {}) {
   const bus = new Bus();
 
   let settings = normalizeSettings(await store.getDoc("settings.json", {}));
-  if (!settings.agents.opencode.chatDirectory) settings.agents.opencode.chatDirectory = path.join(home, "chat-workspace");
-  await fsp.mkdir(settings.agents.opencode.chatDirectory, { recursive: true }).catch(() => {});
   const getSettings = () => settings;
 
   const registry = new AgentRegistry(getSettings);
-  const catalog = new ModelCatalog({ registry, getSettings });
+  const catalog = new ModelCatalog({ getSettings });
   const memory = new MemoryService({ store, bus });
   const questions = new QuestionService({ bus });
   const tasks = await new TaskService({ store, bus, registry, getSettings }).init();
@@ -83,7 +81,6 @@ export async function createApp({ port = appPort(), home = dataDir() } = {}) {
     catalog.invalidate();
     const o = settings.agents.opencode;
     if (o.baseUrl !== prevOc.baseUrl || o.password !== prevOc.password || o.username !== prevOc.username || o.enabled !== prevOc.enabled) {
-      resetAgentCache();
       if (o.enabled) oc.restartEvents();
       else oc.stopEvents();
     }
@@ -105,7 +102,6 @@ export async function createApp({ port = appPort(), home = dataDir() } = {}) {
       agents: AGENT_CATALOG,
       dataDir: home,
       mcpConfig: mcpConfigSnippet(),
-      chatAgent: { name: CHAT_AGENT_NAME, config: CHAT_AGENT_CONFIG },
       liveVoices: LIVE_VOICES,
       update: lastUpdate,
     })],
@@ -128,6 +124,10 @@ export async function createApp({ port = appPort(), home = dataDir() } = {}) {
     ["GET", "/api/models", async ({ url }) => {
       const data = await catalog.list({ refresh: url.searchParams.has("refresh") });
       return { ...data, selected: settings.model.selected };
+    }],
+    ["POST", "/api/local/detect", async ({ body }) => {
+      const ports = Array.isArray(body?.ports) ? body.ports.filter((p) => Number.isInteger(p?.port) && p.port > 0 && p.port < 65536).slice(0, 20) : undefined;
+      return { items: await detectLocalServers({ ports }) };
     }],
     ["POST", "/api/connections/:id/models", async ({ params }) => {
       const conn = settings.connections.find((c) => c.id === params.id);
@@ -364,11 +364,6 @@ export async function createApp({ port = appPort(), home = dataDir() } = {}) {
     ["GET", "/api/opencode/status", async () => oc.status()],
     ["POST", "/api/opencode/start", async () => oc.startServer()],
     ["GET", "/api/opencode/mcp-config", async () => mcpConfigSnippet()],
-    ["POST", "/api/opencode/install-chat-agent", async () => {
-      await oc.patchGlobalConfig({ agent: { [CHAT_AGENT_NAME]: CHAT_AGENT_CONFIG } });
-      resetAgentCache();
-      return { ok: true, agent: CHAT_AGENT_NAME };
-    }],
     ["GET", "/api/opencode/projects", async () => oc.projects()],
     ["GET", "/api/opencode/agents", async ({ url }) => oc.agents(url.searchParams.get("directory") || undefined)],
     ["GET", "/api/opencode/sessions", async ({ url }) => {

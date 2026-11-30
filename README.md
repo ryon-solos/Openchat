@@ -22,11 +22,11 @@ and restarts; nothing is downloaded again.
 ```
             ┌──────────────────────── your machine ───────────────────────┐
  browser ──▶│  OpenChat  (127.0.0.1:4317)                                 │
-            │   ├─ chat ──────────────▶ OpenCode HTTP server (:4096)      │
-            │   │   (OpenCode's models, tool-less session)                │
-            │   ├─ tasks ─────────────▶ OpenCode sessions in your project │
+            │   ├─ chat ──────────────▶ Google AI Studio (Gemini, default) │
+            │   │                       or any provider you add a key for│
+            │   ├─ tasks ─────────────▶ OpenCode HTTP server (:4096)      │
             │   │   (progress, permissions, questions, diffs stream back) │
-            │   └─ optional API keys ─▶ OpenAI / Anthropic / OpenRouter … │
+            │   └─ local models ──────▶ Ollama / LM Studio / FreeLLMAPI … │
             │                                                             │
             │  OpenCode ──launches──▶ openchat mcp (stdio) ──▶ OpenChat   │
             │   tools: report results, read chats, post messages, ask you │
@@ -72,26 +72,29 @@ saved during a voice call show up in text chats right away, and the other way ro
 Import): paste a list or open a file, untick anything you don't want, and import.
 Duplicates are skipped. You can export your memories as a file too.
 
-### Use OpenCode's models directly
-OpenCode already holds your provider credentials (Anthropic, OpenAI, OpenRouter, Copilot,
-local models, …). OpenChat lists every model from OpenCode's `/config/providers` and chats
-through it. No second API key is needed. Each OpenChat conversation maps to an OpenCode
-session that:
+### Models: Gemini by default, any provider you like
+- **Google AI Studio (Gemini) is built in and required.** On first start OpenChat asks for
+  the free key (aistudio.google.com/apikey); the same key powers live voice. Gemini answers
+  every chat until you pick something else.
+- **Add providers with your own keys** (Settings → AI models & keys): FreeLLMAPI
+  (recommended: free, pools many free tiers behind one key), OpenRouter, NVIDIA NIM,
+  TokenRouter, DeepSeek, Anthropic, OpenAI, Kimi, Z.ai, Groq, Mistral, xAI, or any
+  OpenAI-compatible server. Each comes with a starter list of model names you can edit;
+  nothing has to be fetched (a "Load list from provider" button is there if you want it).
+- **Pick the model** per chat from the menu at the top, or set a default.
+- **Local models:** "Detect models on this computer" finds Ollama, LM Studio, Jan,
+  llama.cpp, vLLM, GPT4All, KoboldCpp, FreeLLMAPI and TokenRouter on their usual ports and
+  connects them in one click.
+- **Search the web:** the globe button (or a setting, for every message). Gemini uses Google
+  Search, Claude and OpenRouter use their own search tools, and for every other provider
+  OpenChat searches the web itself and hands the model the results. Answers show their
+  sources as links.
 
-- lives in a separate folder (`~/.openchat/chat-workspace`), so it never clutters your code projects
-- is created with every tool **denied** at the session level (and `tools: {"*": false}` per
-  prompt), so chat can never touch files
-- uses a hidden, tool-less `openchat` agent when you install it (one click in Settings)
-
-OpenChat needs OpenCode's **server** (`opencode serve`, port 4096). The OpenCode terminal
-app doesn't open that port by itself, so OpenChat starts `opencode serve` in the background
-whenever it needs it and nothing answers (Settings → Coding helper → Start it automatically,
-on by default). It finds the `opencode` program even when your login PATH doesn't include it,
-and the server's output goes to `~/.openchat/opencode-serve.log`.
-
-If OpenCode isn't running, or you want a model it doesn't have, add your own key for
-OpenAI, Anthropic, OpenRouter, Gemini, Groq, DeepSeek, Mistral, xAI, Ollama, LM Studio, or
-any OpenAI-compatible endpoint.
+OpenCode is only the coding helper now: chat doesn't use OpenCode's models. OpenChat needs
+OpenCode's **server** (`opencode serve`, port 4096) for coding jobs, and starts it in the
+background when a job needs it (Settings → Coding helper → Start it automatically, on by
+default). It finds the `opencode` program even when your login PATH doesn't include it, and
+the server's output goes to `~/.openchat/opencode-serve.log`.
 
 ### Full control of OpenCode from chat
 - **Delegate:** ask in plain language (“have OpenCode fix the failing auth test”), flip the

@@ -1,5 +1,5 @@
-// OpenAI-compatible Chat Completions (OpenAI, OpenRouter, Gemini's OpenAI
-// endpoint, Groq, DeepSeek, Mistral, xAI, Ollama, LM Studio, ...).
+// OpenAI-compatible Chat Completions (OpenAI, OpenRouter, NVIDIA NIM, DeepSeek,
+// Kimi, Z.ai, Groq, Mistral, xAI, FreeLLMAPI, TokenRouter, local servers, ...).
 import { parseSSE } from "../sse.js";
 
 function toOpenAIMessages(system, messages) {
@@ -19,7 +19,7 @@ function toOpenAIMessages(system, messages) {
   return out;
 }
 
-export async function* streamOpenAI({ connection, model, system, messages, temperature, maxTokens, signal }) {
+export async function* streamOpenAI({ connection, model, system, messages, temperature, maxTokens, signal, webSearch }) {
   const body = {
     model,
     messages: toOpenAIMessages(system, messages),
@@ -29,6 +29,7 @@ export async function* streamOpenAI({ connection, model, system, messages, tempe
   // most compatible servers only understand max_tokens.
   if (maxTokens) body[connection.preset === "openai" ? "max_completion_tokens" : "max_tokens"] = maxTokens;
   if (typeof temperature === "number") body.temperature = temperature;
+  if (webSearch) body.plugins = [{ id: "web" }]; // OpenRouter's web search
   if (connection.preset === "openai" || connection.preset === "openrouter") body.stream_options = { include_usage: true };
 
   const headers = { "content-type": "application/json", accept: "text/event-stream" };
@@ -36,7 +37,13 @@ export async function* streamOpenAI({ connection, model, system, messages, tempe
   if (connection.preset === "openrouter") {
     headers["x-title"] = "OpenChat";
   }
-  const res = await fetch(`${connection.baseUrl}/chat/completions`, { method: "POST", headers, body: JSON.stringify(body), signal });
+  let res;
+  try {
+    res = await fetch(`${connection.baseUrl}/chat/completions`, { method: "POST", headers, body: JSON.stringify(body), signal });
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    throw new Error(`${connection.name} isn't reachable at ${connection.baseUrl}${/127\.0\.0\.1|localhost/.test(connection.baseUrl) ? ". Is it running on this computer?" : ` (${err.cause?.code || err.message}).`}`);
+  }
   if (!res.ok) {
     const text = await res.text().catch(() => "");
     let msg = text;
@@ -45,6 +52,7 @@ export async function* streamOpenAI({ connection, model, system, messages, tempe
     } catch {}
     throw Object.assign(new Error(`${connection.name} error ${res.status}: ${msg.slice(0, 500)}`), { status: res.status });
   }
+  const sources = new Map();
   for await (const evt of parseSSE(res.body, signal)) {
     if (evt.data === "[DONE]") break;
     let data;
@@ -59,9 +67,11 @@ export async function* streamOpenAI({ connection, model, system, messages, tempe
     const reasoning = delta.reasoning_content ?? delta.reasoning;
     if (typeof reasoning === "string" && reasoning) yield { type: "reasoning", text: reasoning };
     if (typeof delta.content === "string" && delta.content) yield { type: "text", text: delta.content };
+    for (const a of delta.annotations || []) if (a.type === "url_citation" && a.url_citation?.url) sources.set(a.url_citation.url, a.url_citation.title || a.url_citation.url);
     if (data.usage) yield { type: "usage", usage: { input: data.usage.prompt_tokens, output: data.usage.completion_tokens } };
     if (choice?.finish_reason === "content_filter") yield { type: "notice", text: "The provider stopped this response with its content filter." };
   }
+  if (sources.size) yield { type: "sources", sources: [...sources].slice(0, 8).map(([url, title]) => ({ url, title })) };
 }
 
 export async function listOpenAIModels(connection) {

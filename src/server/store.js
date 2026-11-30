@@ -41,7 +41,6 @@ export class Store {
 
   async init() {
     await fsp.mkdir(this.convDir, { recursive: true, mode: 0o700 });
-    await fsp.mkdir(path.join(this.dir, "chat-workspace"), { recursive: true, mode: 0o700 });
     return this;
   }
 

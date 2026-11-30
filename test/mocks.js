@@ -180,3 +180,55 @@ export async function startMockOpenAI() {
   const port = await listen(server);
   return { state, url: `http://127.0.0.1:${port}/v1`, close: () => new Promise((r) => server.close(r)) };
 }
+
+// Fake Google AI Studio REST API (Gemini): the default chat provider.
+// state.reply({ system, text, body, model }) returns the reply text; title
+// requests get their own answer so they never consume scripted replies.
+export async function startMockGemini() {
+  const state = {
+    requests: [],
+    titleRequests: [],
+    reply: ({ text }) => `Gemini says: ${text}`,
+    grounding: null, // [{ uri, title }] to attach as search sources
+    models: [{ name: "models/gemini-flash-latest", displayName: "Gemini Flash Latest", supportedGenerationMethods: ["generateContent"] }, { name: "models/gemini-9-ultra", displayName: "Gemini 9 Ultra", supportedGenerationMethods: ["generateContent"] }],
+  };
+  const server = http.createServer(async (req, res) => {
+    const u = new URL(req.url, "http://x");
+    if (req.method === "GET" && u.pathname.endsWith("/models")) return json(res, 200, { models: state.models });
+    const m = /\/models\/([^/:]+):streamGenerateContent$/.exec(u.pathname);
+    if (m && req.method === "POST") {
+      if (req.headers["x-goog-api-key"] !== state.key && state.key) return json(res, 400, { error: { message: "API key not valid" } });
+      const b = await body(req);
+      const system = b.systemInstruction?.parts?.map((p) => p.text).join("") || "";
+      const last = b.contents?.at(-1);
+      const text = (last?.parts || []).map((p) => p.text || "").join("");
+      const entry = { model: decodeURIComponent(m[1]), body: b, system, text };
+      const isTitle = system.startsWith("You write short titles");
+      if (isTitle) state.titleRequests.push(entry);
+      else state.requests.push(entry);
+      const out = isTitle ? "Mock Title" : await state.reply(entry);
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      const pieces = String(out).match(/[\s\S]{1,14}/g) || [""];
+      pieces.forEach((piece, i) => {
+        const cand = { content: { role: "model", parts: [{ text: piece }] } };
+        if (i === pieces.length - 1) {
+          cand.finishReason = "STOP";
+          if (state.grounding && b.tools?.some((t) => t.google_search)) cand.groundingMetadata = { groundingChunks: state.grounding.map((g) => ({ web: g })) };
+        }
+        res.write(`data: ${JSON.stringify({ candidates: [cand], usageMetadata: { promptTokenCount: 11, candidatesTokenCount: 5 } })}\n\n`);
+      });
+      return res.end();
+    }
+    json(res, 404, { error: { message: "not found" } });
+  });
+  const port = await listen(server);
+  return {
+    state,
+    url: `http://127.0.0.1:${port}/v1beta`,
+    last: () => state.requests.at(-1),
+    close: () => {
+      server.closeAllConnections?.();
+      return new Promise((r) => server.close(r));
+    },
+  };
+}

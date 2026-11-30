@@ -48,20 +48,17 @@ after(() => {
   fs.rmSync(home, { recursive: true, force: true });
 });
 
-test("models load after OpenChat starts OpenCode's server by itself", async () => {
+test("OpenChat starts OpenCode's server by itself when a coding job needs it", async () => {
   const port = await freePort();
   const { createApp } = await import("../src/server/index.js");
   const { applySettingsPatch } = await import("../src/server/settings.js");
   const app = await createApp({ port: await freePort(), home });
   assert.equal(app.getSettings().agents.opencode.autoStart, true, "auto-start is on by default");
   await app.saveSettings(applySettingsPatch(app.getSettings(), { agents: { opencode: { baseUrl: `http://127.0.0.1:${port}`, binary: fake } } }));
-  const data = await app.chat.catalog.list({ refresh: true });
+  assert.equal(await app.registry.opencode.ensureRunning(), true);
   const started = JSON.parse(fs.readFileSync(path.join(home, "args.json"), "utf8"));
   pid = started.pid;
   assert.deepEqual(started.args, ["serve", "--port", String(port), "--hostname", "127.0.0.1"]);
-  assert.deepEqual(data.errors, []);
-  assert.equal(data.models[0].id, "opencode:acme/m1");
-  assert.equal(data.opencodeDefault, "opencode:acme/m1");
   assert.match(fs.readFileSync(path.join(home, "opencode-serve.log"), "utf8"), /fake opencode listening/);
   const st = await app.registry.opencode.status();
   assert.equal(st.connected, true);
