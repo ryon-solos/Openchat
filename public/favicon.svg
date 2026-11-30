@@ -1,1 +1,19 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="6" fill="#1f1f1f"/><path d="M8 9h16v11H14l-6 5z" fill="none" stroke="#fab283" stroke-width="2.5" stroke-linejoin="round"/><path d="M13 13.5l-2 1.5 2 1.5M19 13.5l2 1.5-2 1.5" fill="none" stroke="#f1ece8" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2b2725"/>
+      <stop offset="1" stop-color="#161414"/>
+    </linearGradient>
+    <linearGradient id="bubble" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffc79d"/>
+      <stop offset="1" stop-color="#f29a63"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <rect x="6" y="6" width="500" height="500" rx="106" fill="none" stroke="#ffffff" stroke-opacity=".06" stroke-width="4"/>
+  <!-- speech bubble -->
+  <path d="M136 120h240a52 52 0 0 1 52 52v132a52 52 0 0 1-52 52H262l-78 62a8 8 0 0 1-13-6v-56h-35a52 52 0 0 1-52-52V172a52 52 0 0 1 52-52z" fill="url(#bubble)"/>
+  <!-- prompt: > _ -->
+  <path d="M178 196l50 42-50 42" fill="none" stroke="#1d1a19" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M260 284h76" fill="none" stroke="#1d1a19" stroke-width="30" stroke-linecap="round"/>
+</svg>

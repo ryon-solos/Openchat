@@ -93,3 +93,16 @@ test("SSE parser handles split chunks and multi-line data", async () => {
   assert.deepEqual(out.map((e) => e.data), ['{"a":1}', "line1\nline2", "last"]);
   assert.equal(out[1].event, "x");
 });
+
+test("availability: HTTP answers map to clear reasons", async () => {
+  const { classify } = await import("../src/server/providers/availability.js");
+  assert.deepEqual(classify(200), { ok: true });
+  assert.equal(classify(429, "Quota exceeded for metric: generate_content_free_tier_requests, limit: 0").reason, "Not included in your free plan");
+  assert.equal(classify(429, "Rate limit reached, slow down").transient, true);
+  assert.equal(classify(429, "You exceeded your current quota, please check your plan and billing details. insufficient_quota").ok, false);
+  assert.equal(classify(402, "").reason, "Needs credit (paid model)");
+  assert.equal(classify(400, "Your credit balance is too low to access the Anthropic API").reason, "Needs credit (paid model)");
+  assert.equal(classify(404, "").ok, false);
+  assert.equal(classify(400, "max_tokens must be at least 32").ok, true, "parameter quirks don't hide a model");
+  assert.equal(classify(503, "overloaded").transient, true);
+});

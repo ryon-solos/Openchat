@@ -55,6 +55,9 @@ test("setup writes OpenCode's config (with a backup), OpenChat settings and logi
   if (process.platform === "linux") {
     const autostart = fs.readFileSync(path.join(process.env.XDG_CONFIG_HOME, "autostart", "openchat.desktop"), "utf8");
     assert.match(autostart, /openchat\.js" start/);
+    const launcher = fs.readFileSync(path.join(process.env.XDG_DATA_HOME, "applications", "openchat.desktop"), "utf8");
+    const icon = /^Icon=(.+)$/m.exec(launcher)?.[1];
+    assert.ok(icon && fs.existsSync(icon), "the app-menu entry points at OpenChat's icon");
     assert.ok(fs.existsSync(path.join(process.env.XDG_DATA_HOME, "applications", "openchat.desktop")));
   }
   const settings = JSON.parse(fs.readFileSync(path.join(process.env.OPENCHAT_HOME, "settings.json"), "utf8"));

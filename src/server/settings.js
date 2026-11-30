@@ -93,6 +93,7 @@ export function defaultSettings() {
     version: 3,
     general: {
       simpleMode: true, // beginner-friendly UI and plain-language replies
+      openAsApp: true, // the app-menu launcher opens OpenChat in its own window (with its icon)
       showAdvanced: false,
       sendOnEnter: true,
       autoScroll: true,
@@ -234,6 +235,7 @@ export function normalizeConnection(c) {
     apiKey: typeof c.apiKey === "string" ? c.apiKey : "",
     models: Array.isArray(c.models) ? [...new Set(c.models.filter((m) => typeof m === "string" && m.trim()).map((m) => m.trim()))].slice(0, 500) : [...(API_PRESETS[preset].models || [])],
     enabled: c.enabled !== false,
+    listAll: c.listAll === true, // also offer every model the provider lists ("Show all models")
   };
 }
 

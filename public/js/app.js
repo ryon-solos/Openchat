@@ -99,6 +99,8 @@ async function loadModels(refresh = false) {
     S.models = { models: [], errors: [{ source: "app", error: e.message }] };
   }
   renderTopbar();
+  if (composerBar) renderComposerBar();
+  S.redrawModelMenu?.();
 }
 async function refreshOcStatus() {
   const was = S.oc.connected;
@@ -406,13 +408,12 @@ function renderTopbar() {
   if (!S.settings) return;
   const id = currentModelId();
   const lbl = modelLabel(id);
-  const modelBtn = h("button", { class: "model-btn", "aria-haspopup": "menu", onclick: () => modelMenu(modelBtn) }, h("span", { class: "name" }, lbl.name), h("span", { class: "src" }, lbl.src), icon("chevron"));
   const active = [...S.tasks.values()].filter((t) => ["running", "starting", "waiting_input", "awaiting_confirmation"].includes(t.status)).length;
   const isTemp = S.current ? S.current.temporary : S.temporary;
   fill($("topbar"), 
     h("button", { class: "icon-btn only-mobile", "aria-label": "Open sidebar", onclick: toggleSidebar }, icon("menu")),
     S.sidebarCollapsed ? h("button", { class: "icon-btn", "aria-label": "Show sidebar", title: "Show sidebar", onclick: toggleSidebar }, icon("sidebar")) : null,
-    aiConnected() ? modelBtn : h("span", { class: "brand-mark topbar-brand" }, "open", h("b", {}, "chat")),
+    h("span", { class: "brand-mark topbar-brand" }, "open", h("b", {}, "chat")),
     isTemp ? h("span", { class: "temp-pill" }, simple() ? "not saved" : "temporary") : null,
     crumbs(),
     h("span", { class: "spacer" }),
@@ -471,16 +472,21 @@ function toggleTemporary() {
   renderTopbar();
 }
 
+// The model picker lives in the message box. It lists only models that work
+// with your keys; the ones that don't are one click away, greyed out with the reason.
 function modelMenu(anchor) {
-  const filter = h("input", { class: "input", placeholder: "Search models…" });
-  const listEl = h("div");
+  const filter = h("input", { class: "mm-search", placeholder: "Search models", "aria-label": "Search models", type: "search" });
+  const listEl = h("div", { class: "mm-list" });
+  let showHidden = false;
   const draw = () => {
-    const q = filter.value.toLowerCase();
-    const models = S.models.models.filter((m) => m.ready && (!q || `${m.name} ${m.id} ${m.group}`.toLowerCase().includes(q)));
+    const q = filter.value.toLowerCase().trim();
+    const match = (m) => !q || `${m.name} ${m.model || ""} ${m.group}`.toLowerCase().includes(q);
+    const usable = S.models.models.filter((m) => m.status !== "unavailable" && match(m));
+    const hidden = S.models.models.filter((m) => m.status === "unavailable" && m.ready && match(m));
     const cur = currentModelId();
     const nodes = [];
     let group = null;
-    for (const m of models.slice(0, 400)) {
+    const item = (m, off) => {
       if (m.group !== group) {
         nodes.push(h("div", { class: "menu-label" }, m.group));
         group = m.group;
@@ -488,13 +494,21 @@ function modelMenu(anchor) {
       nodes.push(
         h(
           "button",
-          { class: `menu-item ${m.id === cur ? "selected" : ""}`, onclick: () => pickModel(m.id) },
-          h("span", {}, m.name),
-          h("span", { class: "meta" }, m.local ? "local" : ""),
+          { class: `menu-item ${m.id === cur ? "selected" : ""} ${off ? "off" : ""}`, title: off ? m.reason : m.model, onclick: () => pickModel(m.id) },
+          h("span", { class: "mm-name" }, m.name),
+          h("span", { class: "meta" }, off ? m.reason : m.status === "unknown" && m.probe ? "checking…" : m.free ? "free" : m.local ? "local" : ""),
+          m.id === cur ? icon("check") : null,
         ),
       );
+    };
+    usable.slice(0, 300).forEach((m) => item(m, false));
+    if (usable.length > 300) nodes.push(h("div", { class: "empty" }, `${usable.length - 300} more: type to search`));
+    if (showHidden) {
+      group = null;
+      if (hidden.length) nodes.push(h("div", { class: "menu-sep" }));
+      hidden.slice(0, 200).forEach((m) => item(m, true));
     }
-    if (!models.length) {
+    if (!usable.length && !(showHidden && hidden.length)) {
       nodes.push(
         h(
           "div",
@@ -505,25 +519,37 @@ function modelMenu(anchor) {
       );
     }
     fill(listEl, ...nodes);
+    fill(
+      footer,
+      hidden.length
+        ? h("button", { class: "mm-link", onclick: () => ((showHidden = !showHidden), draw()) }, showHidden ? "Hide models that don't work" : `${hidden.length} hidden: your keys can't use them`)
+        : h("span", { class: "mm-note" }, S.models.checking ? "Checking which models work…" : ""),
+      h("span", { class: "spacer" }),
+      h("button", { class: "icon-btn xs", title: "Check again", "aria-label": "Check which models work", onclick: () => recheckModels(draw) }, icon("refresh")),
+      h("button", { class: "icon-btn xs", title: "Add a provider or local model", "aria-label": "Add a provider", onclick: () => (closePopover(), showSettings("models")) }, icon("plus")),
+    );
   };
+  const footer = h("div", { class: "mm-foot" });
   filter.addEventListener("input", draw);
+  filter.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") listEl.querySelector(".menu-item:not(.off)")?.click();
+  });
   draw();
-  popover(
-    anchor,
-    h(
-      "div",
-      { class: "model-menu" },
-      filter,
-      listEl,
-      h("div", { class: "menu-sep" }),
-      ...menuItems([
-        { icon: "check", text: "Make current model the default", onClick: () => saveSettings({ model: { selected: currentModelId() } }).then(() => toast("Default model saved", "ok")) },
-        { icon: "refresh", text: "Refresh model list", onClick: () => loadModels(true) },
-        { icon: "plus", text: "Add a provider or local model…", onClick: () => showSettings("models") },
-      ]),
-    ),
-    { className: "model-menu-pop" },
-  );
+  popover(anchor, h("div", { class: "model-menu compact" }, filter, listEl, footer), { className: "model-menu-pop", align: "start" });
+  S.redrawModelMenu = draw;
+}
+
+async function recheckModels(after) {
+  toast("Checking which models work with your keys…");
+  try {
+    S.models = await post("/api/models/check");
+    renderComposerBar();
+    after?.();
+    const off = S.models.models.filter((m) => m.status === "unavailable" && m.ready).length;
+    toast(off ? `${off} models hidden: your keys can't use them` : "All your models work", "ok");
+  } catch (e) {
+    toast(e.message, "err");
+  }
 }
 
 function startOpenCodeButton(label = simple() ? "Start coding helper" : "Start OpenCode") {
@@ -561,6 +587,7 @@ async function pickModel(id) {
   }
   S.modelOverride = id;
   renderTopbar();
+  renderComposerBar();
 }
 
 // ---------------------------------------------------------------- conversations
@@ -1783,6 +1810,7 @@ function renderComposerBar() {
     ),
     h("span", { class: "spacer" }),
     simple() ? null : h("span", { class: "hint" }, S.settings.general.sendOnEnter ? "⏎ send · ⇧⏎ newline" : `${isMac() ? "⌘" : "Ctrl"}⏎ send`),
+    aiConnected() ? modelChip() : null,
     h("button", { class: "icon-btn talk-mini", title: "Talk live", "aria-label": "Start live voice chat", onclick: openVoice }, icon("waves")),
     sendBtn,
   );
@@ -1790,6 +1818,12 @@ function renderComposerBar() {
   updatePlaceholder();
   disclaimerEl.textContent = simple() ? "OpenChat can make mistakes. Check important things." : "OpenChat can make mistakes. OpenCode edits files on your machine: review what it does.";
   updateSendButton();
+}
+
+function modelChip() {
+  const lbl = modelLabel(currentModelId());
+  const btn = h("button", { class: "model-chip", title: `${lbl.name}${lbl.src ? ` · ${lbl.src}` : ""}`, "aria-haspopup": "menu", "aria-label": `Model: ${lbl.name}. Change model`, onclick: () => modelMenu(btn) }, h("span", { class: "name" }, lbl.name), icon("chevron"));
+  return btn;
 }
 
 function updatePlaceholder() {
@@ -2272,6 +2306,9 @@ function onServerEvent({ type, data }) {
       if (S.panelOpen && S.panelTab === "tasks" && !document.querySelector(`.panel [data-task-id="${data.id}"]`)) renderPanel();
       break;
     }
+    case "models.checked":
+      loadModels(true);
+      break;
     case "project.updated":
     case "project.deleted":
       loadProjects();

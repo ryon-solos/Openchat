@@ -11,7 +11,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
 import { ROOT, appUrl, dataDir } from "./server/paths.js";
 // Older versions added a tool-less "openchat" chat agent to OpenCode; setup now removes it.
 const OLD_CHAT_AGENT = "openchat";
@@ -78,18 +78,28 @@ export function mergeOpencodeConfig(cfg, { undo = false } = {}) {
   return next;
 }
 
+const ICONS = path.join(ROOT, "public", "icons");
+
 function loginItemPaths() {
   const home = os.homedir();
-  if (process.platform === "darwin") return { login: path.join(home, "Library", "LaunchAgents", "ai.openchat.app.plist") };
+  if (process.platform === "darwin")
+    return { login: path.join(home, "Library", "LaunchAgents", "ai.openchat.app.plist"), app: path.join(home, "Applications", "OpenChat.app") };
   if (process.platform === "win32") {
     const programs = path.join(process.env.APPDATA || path.join(home, "AppData", "Roaming"), "Microsoft", "Windows", "Start Menu", "Programs");
-    return { login: path.join(programs, "Startup", "OpenChat.vbs"), launcher: path.join(programs, "OpenChat.vbs") };
+    return {
+      login: path.join(programs, "Startup", "OpenChat.vbs"),
+      shortcut: path.join(programs, "OpenChat.lnk"),
+      launcher: path.join(dataDir(), "OpenChat.vbs"),
+      oldLauncher: path.join(programs, "OpenChat.vbs"), // earlier versions put the script itself in the menu
+    };
   }
   const cfg = process.env.XDG_CONFIG_HOME || path.join(home, ".config");
   const data = process.env.XDG_DATA_HOME || path.join(home, ".local", "share");
   return { login: path.join(cfg, "autostart", "openchat.desktop"), launcher: path.join(data, "applications", "openchat.desktop") };
 }
 
+// Files that make OpenChat start at login and show up, with its icon, in the
+// app menu / Start menu / Applications folder. Values: text, or { copy, mode }.
 function loginItemFiles() {
   const node = process.execPath;
   const p = loginItemPaths();
@@ -103,6 +113,22 @@ function loginItemFiles() {
   <key>RunAtLoad</key><true/>
 </dict></plist>
 `;
+    // A tiny app bundle so OpenChat has its icon in Launchpad, Spotlight and the Dock.
+    files[path.join(p.app, "Contents", "Info.plist")] = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleName</key><string>OpenChat</string>
+  <key>CFBundleDisplayName</key><string>OpenChat</string>
+  <key>CFBundleIdentifier</key><string>ai.openchat.launcher</string>
+  <key>CFBundleExecutable</key><string>OpenChat</string>
+  <key>CFBundleIconFile</key><string>openchat</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSUIElement</key><true/>
+</dict></plist>
+`;
+    files[path.join(p.app, "Contents", "MacOS", "OpenChat")] = { text: `#!/bin/sh\nexec "${node}" "${BIN}" start --open\n`, mode: 0o755 };
+    files[path.join(p.app, "Contents", "Resources", "openchat.icns")] = { copy: path.join(ICONS, "openchat.icns") };
   } else if (process.platform === "win32") {
     const vbs = (args) => `CreateObject("WScript.Shell").Run """${node}"" ""${BIN}"" ${args}", 0, False\r\n`;
     files[p.login] = vbs("start");
@@ -113,14 +139,46 @@ Type=Application
 Name=OpenChat
 Comment=Chat with AI and your coding helper
 Exec="${node}" "${BIN}" ${args}
+Icon=${path.join(ICONS, "openchat-256.png")}
 Terminal=false
-Categories=Utility;
+Categories=Utility;Chat;
+StartupWMClass=OpenChat
 ${extra}
 `;
     files[p.login] = entry("start", "X-GNOME-Autostart-enabled=true\nNoDisplay=true");
     files[p.launcher] = entry("start --open", "");
   }
   return files;
+}
+
+function writeLoginItems({ undo, dryRun }) {
+  const p = loginItemPaths();
+  const files = loginItemFiles();
+  const touched = Object.keys(files);
+  if (dryRun) return touched;
+  if (undo) {
+    for (const f of touched) fs.rmSync(f, { force: true });
+    if (p.app) fs.rmSync(p.app, { recursive: true, force: true });
+    if (p.shortcut) fs.rmSync(p.shortcut, { force: true });
+    if (p.oldLauncher) fs.rmSync(p.oldLauncher, { force: true });
+    return touched;
+  }
+  for (const [f, v] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    if (typeof v === "string") fs.writeFileSync(f, v);
+    else if (v.copy) fs.copyFileSync(v.copy, f);
+    else fs.writeFileSync(f, v.text, { mode: v.mode });
+  }
+  if (p.oldLauncher) fs.rmSync(p.oldLauncher, { force: true });
+  // Windows: a real Start-menu shortcut, so it gets OpenChat's icon.
+  if (p.shortcut) {
+    const q = (x) => x.replace(/'/g, "''");
+    const ps = `$s=(New-Object -ComObject WScript.Shell).CreateShortcut('${q(p.shortcut)}');$s.TargetPath=(Join-Path $env:WINDIR 'System32\\wscript.exe');$s.Arguments='"${q(p.launcher)}"';$s.IconLocation='${q(path.join(ICONS, "openchat.ico"))},0';$s.Description='OpenChat';$s.Save()`;
+    execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], { stdio: "ignore", timeout: 20000 });
+    touched.push(p.shortcut);
+  }
+  if (p.app) touched.push(p.app);
+  return touched;
 }
 
 async function health() {
@@ -231,16 +289,8 @@ export async function runSetup({ undo = false, dryRun = false, loginItem = true,
   // 5. login item + app launcher
   if (loginItem || undo) {
     try {
-      const files = loginItemFiles();
-      for (const [f, content] of Object.entries(files)) {
-        if (dryRun) continue;
-        if (undo) fs.rmSync(f, { force: true });
-        else {
-          fs.mkdirSync(path.dirname(f), { recursive: true });
-          fs.writeFileSync(f, content);
-        }
-      }
-      step(undo ? "Removed OpenChat from login items and app menu" : "OpenChat starts when you log in and appears in your app menu", "ok", Object.keys(files).join(", "));
+      const touched = writeLoginItems({ undo, dryRun });
+      step(undo ? "Removed OpenChat from login items and app menu" : "OpenChat starts when you log in and appears in your app menu with its icon", "ok", touched.join(", "));
     } catch (err) {
       step("Login item", "warn", err.message);
     }

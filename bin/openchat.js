@@ -9,6 +9,9 @@
 //                               complete setup in one go (see SETUP.md)
 //   openchat update [--check]   update OpenChat from GitHub and restart it
 import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 const [, , cmd = "start", ...rest] = process.argv;
 
@@ -18,10 +21,52 @@ if (major < 22) {
   process.exit(1);
 }
 
-function openBrowser(url) {
-  const opener = process.platform === "darwin" ? ["open", [url]] : process.platform === "win32" ? ["cmd", ["/c", "start", "", url]] : ["xdg-open", [url]];
+// Opens OpenChat in its own app window (Chrome, Edge, Brave or Chromium in
+// --app mode), so it gets OpenChat's icon in the taskbar or Dock. Falls back to
+// a normal browser tab. Settings → General → "Open in its own window" turns it off.
+function appBrowser() {
+  const exists = (p) => p && fs.existsSync(p);
+  if (process.platform === "win32") {
+    const pf = [process.env["ProgramFiles(x86)"], process.env.ProgramFiles, process.env.LOCALAPPDATA].filter(Boolean);
+    for (const rel of ["Microsoft\\Edge\\Application\\msedge.exe", "Google\\Chrome\\Application\\chrome.exe", "BraveSoftware\\Brave-Browser\\Application\\brave.exe"])
+      for (const base of pf) if (exists(path.join(base, rel))) return path.join(base, rel);
+    return null;
+  }
+  if (process.platform === "darwin") {
+    for (const app of ["Google Chrome", "Microsoft Edge", "Brave Browser", "Chromium"]) {
+      const bin = `/Applications/${app}.app/Contents/MacOS/${app}`;
+      if (exists(bin)) return bin;
+    }
+    return null;
+  }
+  for (const name of ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge", "brave-browser"]) {
+    for (const dir of (process.env.PATH || "").split(":")) if (dir && exists(path.join(dir, name))) return path.join(dir, name);
+  }
+  return null;
+}
+
+function openAsAppWanted() {
   try {
-    spawn(opener[0], opener[1], { stdio: "ignore", detached: true }).unref();
+    const home = process.env.OPENCHAT_HOME || path.join(os.homedir(), ".openchat");
+    return JSON.parse(fs.readFileSync(path.join(home, "settings.json"), "utf8")).general?.openAsApp !== false;
+  } catch {
+    return true;
+  }
+}
+
+function openBrowser(url) {
+  const app = openAsAppWanted() ? appBrowser() : null;
+  const opener = app
+    ? [app, [`--app=${url}`, "--class=OpenChat", "--name=OpenChat"]]
+    : process.platform === "darwin"
+      ? ["open", [url]]
+      : process.platform === "win32"
+        ? ["cmd", ["/c", "start", "", url]]
+        : ["xdg-open", [url]];
+  try {
+    const child = spawn(opener[0], opener[1], { stdio: "ignore", detached: true });
+    child.on("error", () => {});
+    child.unref();
   } catch {}
 }
 
