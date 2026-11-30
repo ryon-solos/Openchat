@@ -7,8 +7,10 @@ or to work on its code. There is no downloadable installer: SETUP.md tells you e
 OpenChat is a local chat app (web UI on `http://127.0.0.1:4317`) that is wired into
 OpenCode two ways:
 
-- **OpenChat → OpenCode**: OpenChat calls OpenCode's HTTP server (`opencode serve`,
-  default `http://127.0.0.1:4096`) to use OpenCode's models for chat and to run coding tasks.
+- **OpenChat → OpenCode**: OpenChat calls OpenCode's HTTP API to run coding tasks: the 2.x
+  background service (found through `~/.local/state/opencode/service.json`) or a 1.x
+  `opencode serve` (default `http://127.0.0.1:4096`). Chat itself runs on Google AI Studio
+  (Gemini) or the providers the user adds, not on OpenCode's models.
 - **OpenCode → OpenChat**: OpenCode launches OpenChat's MCP server (stdio), which gives
   OpenCode tools such as `openchat_report_task_result`, `openchat_read_conversation`,
   `openchat_send_message` and `openchat_ask_user`.
