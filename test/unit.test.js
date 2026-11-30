@@ -74,7 +74,8 @@ test("host and origin checks", () => {
 });
 
 test("model selection parsing", () => {
-  assert.deepEqual(parseSelection("opencode:anthropic/claude-opus-5-5"), { kind: "opencode", providerID: "anthropic", modelID: "claude-opus-5-5" });
+  assert.deepEqual(parseSelection("gemini/gemini-flash-latest"), { kind: "gemini", model: "gemini-flash-latest" });
+  assert.equal(parseSelection("opencode:anthropic/claude-opus-5-5"), null, "chat no longer runs on OpenCode's models");
   assert.deepEqual(parseSelection("api:conn_1/openai/gpt-x"), { kind: "api", connectionId: "conn_1", model: "openai/gpt-x" });
   assert.equal(parseSelection("garbage"), null);
 });

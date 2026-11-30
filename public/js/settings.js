@@ -11,7 +11,7 @@ const ALL_SECTIONS = [
   ["memory", "Memory", "Memory", "brain"],
   ["live", "Live voice", "Live voice", "waves"],
   ["agents", "Coding helper", "Coding helper", "terminal"],
-  ["models", "Models & API keys", "AI models & keys", "cpu", true],
+  ["models", "Models & API keys", "AI models & keys", "cpu"],
   ["delegation", "Delegation", "Delegation", "share", true],
   ["mcp", "MCP & integrations", "MCP & integrations", "plug", true],
   ["updates", "Updates", "Updates", "download"],
@@ -606,136 +606,250 @@ function importMemoriesDialog(onDone) {
 
 async function models() {
   const st = ctx.getState();
-  const cat = st.models;
-  const opts = [["", "Automatic (OpenCode's default model)"], ...cat.models.map((m) => [m.id, `${m.group} — ${m.name}`])];
-  const connWrap = h("div");
   const presets = st.boot.apiPresets;
-  const drawConns = () => {
-    const conns = S().connections;
-    fill(connWrap, ...(conns.length ? conns.map(connCard) : [h("div", { class: "empty-note" }, "No API keys added. You only need one if you want models that OpenCode doesn't provide.")]));
+  const newId = () => `conn_${Math.random().toString(36).slice(2, 10)}`;
+  const connWrap = h("div", { class: "conn-list" });
+  let openId = null; // the card shown expanded
+  const refreshAll = async () => {
+    await ctx.reloadModels();
+    drawConns();
+    drawDefault();
   };
   const saveConns = async (conns) => {
     await save({ connections: conns });
-    ctx.reloadModels();
-    drawConns();
+    await refreshAll();
   };
+  const addPreset = async (id, extra = {}) => {
+    const p = presets[id];
+    const c = { id: newId(), preset: id, kind: p.kind, name: p.name, baseUrl: p.baseUrl, apiKey: "", models: [...(p.models || [])], enabled: true, ...extra };
+    openId = c.id;
+    await saveConns([...S().connections, c]);
+    connWrap.querySelector(`[data-conn="${c.id}"] input[type=password]`)?.focus();
+  };
+
+  // ---- one provider card ----
   const connCard = (c) => {
+    const p = presets[c.preset] || presets.custom;
+    const open = openId === c.id;
+    const head = h(
+      "button",
+      { class: "conn-head", onclick: () => ((openId = open ? null : c.id), drawConns()), "aria-expanded": String(open) },
+      h("span", { class: "nm" }, c.name),
+      p.recommended ? h("span", { class: "pill rec" }, "recommended") : null,
+      h("span", { class: `pill ${c.hasKey || p.local ? "ok" : "bad"}` }, c.hasKey ? "key saved" : p.local ? "on this computer" : "needs a key"),
+      h("span", { class: "meta" }, `${c.models.length} ${c.models.length === 1 ? "model" : "models"}`),
+      h("span", { class: `caret ${open ? "open" : ""}` }, icon("chevron")),
+    );
+    if (!open) return h("div", { class: `conn-card ${c.enabled ? "" : "disabled"}`, "data-conn": c.id }, head);
+    const key = h("input", { class: "input", type: "password", value: c.apiKey, placeholder: p.keyHint || (p.local ? "Usually not needed" : "Paste your API key"), autocomplete: "off" });
+    const base = h("input", { class: "input", value: c.baseUrl, placeholder: "https://…/v1" });
     const name = h("input", { class: "input", value: c.name });
-    const base = h("input", { class: "input", value: c.baseUrl, placeholder: "https://…" });
-    const key = h("input", { class: "input", type: "password", value: c.apiKey, placeholder: c.preset === "ollama" || c.preset === "lmstudio" ? "not needed for local servers" : "API key", autocomplete: "off" });
-    const modelsTa = h("textarea", { class: "textarea", rows: 2, style: { minHeight: "54px" }, placeholder: "model ids, comma or newline separated" }, c.models.join(", "));
     const enabled = h("input", { type: "checkbox", checked: c.enabled });
-    const kind = h("select", { class: "select" }, h("option", { value: "openai", selected: c.kind === "openai" }, "OpenAI-compatible API"), h("option", { value: "anthropic", selected: c.kind === "anthropic" }, "Anthropic Messages API"));
-    const collect = () => ({
-      ...c,
-      name: name.value,
-      baseUrl: base.value.trim(),
-      apiKey: key.value,
-      kind: kind.value,
-      enabled: enabled.checked,
-      models: modelsTa.value.split(/[\s,]+/).filter(Boolean),
-    });
+    const kind = h("select", { class: "select" }, h("option", { value: "openai", selected: c.kind === "openai" }, "OpenAI-compatible"), h("option", { value: "anthropic", selected: c.kind === "anthropic" }, "Anthropic Messages"));
+    const modelsTa = h("textarea", { class: "textarea", rows: 3, placeholder: "One model id per line, e.g. deepseek-chat" }, c.models.join("\n"));
+    const collect = () => ({ ...c, name: name.value.trim() || c.name, baseUrl: base.value.trim(), apiKey: key.value, kind: kind.value, enabled: enabled.checked, models: modelsTa.value.split(/[\n,]+/).map((x) => x.trim()).filter(Boolean) });
+    const others = () => S().connections.map((x) => (x.id === c.id ? collect() : x));
     return h(
       "div",
-      { class: `card ${c.enabled ? "" : "disabled"}` },
-      h("div", { class: "card-head" }, h("span", { class: "nm" }, c.name), h("span", { class: `pill ${c.hasKey ? "ok" : ""}` }, c.hasKey ? "key saved" : "no key"), h("label", { class: "switch", title: "Enabled" }, enabled, h("span"))),
+      { class: `conn-card open ${c.enabled ? "" : "disabled"}`, "data-conn": c.id },
+      head,
       h(
         "div",
-        { class: "grid2", style: { marginTop: "10px" } },
-        h("div", { class: "field" }, h("label", {}, "Name"), name),
-        h("div", { class: "field" }, h("label", {}, "API type"), kind),
-        h("div", { class: "field" }, h("label", {}, "Base URL"), base),
-        h("div", { class: "field" }, h("label", {}, "API key (stored locally in ~/.openchat, never shown again)"), key),
-      ),
-      h("div", { class: "field", style: { marginTop: "8px" } }, h("label", {}, `Models (${c.models.length})`), modelsTa),
-      h(
-        "div",
-        { class: "t-actions", style: { marginTop: "10px", display: "flex", gap: "6px", flexWrap: "wrap" } },
+        { class: "conn-body" },
+        p.about ? h("p", { class: "fine" }, p.about) : null,
         h(
-          "button",
-          {
-            class: "btn sm primary",
-            onclick: async () => {
-              const all = S().connections.map((x) => (x.id === c.id ? collect() : x));
-              await saveConns(all);
-              toast("Saved", "ok");
-            },
-          },
-          "Save",
+          "div",
+          { class: "field" },
+          h("label", {}, "API key", p.keyUrl ? h("a", { href: p.keyUrl, target: "_blank", rel: "noopener" }, p.local ? "How to install ↗" : "Get a key ↗") : null),
+          key,
         ),
+        h("div", { class: "field" }, h("label", {}, "Models you can pick", h("span", { class: "muted" }, "edit freely: one per line")), modelsTa),
+        showAdv()
+          ? h(
+              "div",
+              { class: "grid2" },
+              h("div", { class: "field" }, h("label", {}, "Name"), name),
+              h("div", { class: "field" }, h("label", {}, "Address (base URL)"), base),
+              h("div", { class: "field" }, h("label", {}, "API type"), kind),
+              h("label", { class: "field inline" }, h("span", { class: "switch" }, enabled, h("span")), "Enabled"),
+            )
+          : null,
         h(
-          "button",
-          {
-            class: "btn sm",
-            onclick: async (e) => {
-              e.target.disabled = true;
-              try {
-                await saveConns(S().connections.map((x) => (x.id === c.id ? collect() : x)));
-                const r = await post(`/api/connections/${c.id}/models`);
-                ctx.getState().settings = await get("/api/settings");
-                toast(`Found ${r.models.length} models`, "ok");
-                ctx.reloadModels();
-                drawConns();
-              } catch (err) {
-                toast(err.message, "err", 6000);
-                e.target.disabled = false;
-              }
+          "div",
+          { class: "btn-row" },
+          h(
+            "button",
+            {
+              class: "btn sm primary",
+              onclick: async () => {
+                await saveConns(others());
+                toast(`${c.name} saved`, "ok");
+              },
             },
-          },
-          icon("refresh"),
-          "Save & fetch models",
-        ),
-        h(
-          "button",
-          {
-            class: "btn sm danger",
-            onclick: async () => {
-              if (await confirmDialog({ title: `Remove ${c.name}?`, message: "Its API key will be deleted from this computer.", confirmText: "Remove", danger: true })) saveConns(S().connections.filter((x) => x.id !== c.id));
+            "Save",
+          ),
+          h(
+            "button",
+            {
+              class: "btn sm",
+              title: "Ask the provider which models your key can use (optional)",
+              onclick: async (e) => {
+                e.target.disabled = true;
+                try {
+                  await save({ connections: others() });
+                  const r = await post(`/api/connections/${c.id}/models`);
+                  ctx.getState().settings = await get("/api/settings");
+                  toast(`Found ${r.models.length} models`, "ok");
+                  await refreshAll();
+                } catch (err) {
+                  toast(`${err.message}. You can still type model names yourself.`, "err", 7000);
+                  e.target.disabled = false;
+                }
+              },
             },
-          },
-          "Remove",
+            "Load list from provider",
+          ),
+          h("span", { class: "spacer" }),
+          h(
+            "button",
+            {
+              class: "btn sm danger",
+              onclick: async () => {
+                if (await confirmDialog({ title: `Remove ${c.name}?`, message: "Its key is deleted from this computer.", confirmText: "Remove", danger: true })) saveConns(S().connections.filter((x) => x.id !== c.id));
+              },
+            },
+            "Remove",
+          ),
         ),
       ),
     );
   };
+  const drawConns = () => {
+    const conns = S().connections;
+    fill(connWrap, ...(conns.length ? conns.map(connCard) : [h("p", { class: "fine" }, "None yet. Gemini handles everything until you add one.")]));
+  };
+
+  // ---- default model ----
+  const defWrap = h("div");
+  const drawDefault = () => {
+    const cat = ctx.getState().models;
+    const ready = cat.models.filter((m) => m.ready);
+    const cur = S().model.selected || cat.defaultModel;
+    const sel = h("select", { class: "select", "aria-label": "Default model" });
+    let group = null;
+    let og = null;
+    for (const m of ready) {
+      if (m.group !== group) {
+        og = h("optgroup", { label: m.group });
+        sel.append(og);
+        group = m.group;
+      }
+      og.append(h("option", { value: m.id, selected: m.id === cur }, m.name));
+    }
+    if (!ready.length) sel.append(h("option", { value: "" }, "Connect Google AI Studio first"));
+    sel.addEventListener("change", () => save({ model: { selected: sel.value } }));
+    fill(defWrap, row("Default model", "Used for new chats. You can switch for any chat from the model menu at the top.", sel));
+  };
   drawConns();
-  const presetSel = h("select", { class: "select", style: { width: "auto" } }, Object.entries(presets).map(([id, p]) => h("option", { value: id }, p.name)));
-  const titleOpts = [["", "Same as the chat model"], ...cat.models.filter((m) => m.source === "api").map((m) => [m.id, `${m.group} — ${m.name}`])];
-  return [
-    section(
-      "Default chat model",
-      cat.errors?.length ? `Some models could not be loaded: ${cat.errors.map((e) => `${e.source}: ${e.error}`).join("; ")}` : "Models from OpenCode use the providers and keys you already set up in OpenCode, so no extra key is needed.",
-      select("model.selected", "Default model", "Used for new chats. You can switch per chat from the top bar.", opts),
-      select("model.titleModel", "Title model (API keys only)", "Model used to name chats. Chats through OpenCode use OpenCode's own small model.", titleOpts),
-      text("model.maxTokens", "Max output tokens", "Upper limit for each reply (API keys).", { type: "number", number: true }),
-      text("model.temperature", "Temperature", "Empty = provider default. Ignored by models that don't accept it (e.g. current Claude models).", { type: "number", number: true, placeholder: "default" }),
-      toggle("model.autoTitle", "Name chats automatically"),
-      area("model.systemPromptExtra", "Extra system prompt", "Advanced: appended to OpenChat's system prompt for every chat.", { max: 4000, rows: 3 }),
-    ),
-    section(
-      "Your own API keys",
-      "Optional fallback for when OpenCode isn't running or doesn't have the model you want. Keys are stored only on this computer, in ~/.openchat/settings.json (file mode 600).",
-      connWrap,
-      h(
-        "div",
-        { style: { display: "flex", gap: "8px", marginTop: "10px", alignItems: "center" } },
-        presetSel,
+  drawDefault();
+
+  // ---- Google AI Studio (built in) ----
+  const gemStatus = h("span", { class: `pill ${S().live.hasKey ? "ok" : "bad"}` }, S().live.hasKey ? "connected" : "not connected");
+  const gemKey = h("input", { class: "input", type: "password", value: S().live.apiKey || "", placeholder: "Paste your Google AI Studio key", autocomplete: "off" });
+  const saveGem = async () => {
+    await save({ live: { apiKey: gemKey.value.trim() } });
+    const ok = !!S().live.hasKey;
+    gemStatus.className = `pill ${ok ? "ok" : "bad"}`;
+    gemStatus.textContent = ok ? "connected" : "not connected";
+    await refreshAll();
+  };
+  gemKey.addEventListener("change", saveGem);
+  const gemExtra = h("textarea", { class: "textarea", rows: 2, placeholder: "Extra Gemini model ids, one per line (optional)" }, (S().model.geminiModels || []).join("\n"));
+  gemExtra.addEventListener("change", async () => {
+    await save({ model: { geminiModels: gemExtra.value.split(/[\n,]+/).map((x) => x.trim()).filter(Boolean) } });
+    await refreshAll();
+  });
+
+  // ---- providers to add ----
+  const order = ["freellmapi", "openrouter", "nvidia", "deepseek", "anthropic", "openai", "kimi", "zai", "tokenrouter", "groq", "mistral", "xai", "custom"];
+  const tiles = h(
+    "div",
+    { class: "provider-grid" },
+    order
+      .filter((id) => presets[id])
+      .map((id) =>
         h(
           "button",
-          {
-            class: "btn",
-            onclick: async () => {
-              const p = presets[presetSel.value];
-              const conns = [...S().connections, { id: `conn_${Math.random().toString(36).slice(2, 10)}`, preset: presetSel.value, kind: p.kind, name: p.name, baseUrl: p.baseUrl, apiKey: "", models: [], enabled: true }];
-              await saveConns(conns);
-            },
-          },
-          icon("plus"),
-          "Add provider",
+          { class: `provider-tile ${presets[id].recommended ? "rec" : ""}`, onclick: () => addPreset(id) },
+          h("span", { class: "nm" }, presets[id].name, presets[id].recommended ? h("span", { class: "pill rec" }, "recommended") : null),
+          h("span", { class: "d" }, presets[id].about || (id === "custom" ? "Any OpenAI-compatible server" : `Use your ${presets[id].name} key`)),
         ),
       ),
+  );
+
+  // ---- local models ----
+  const localWrap = h("div", { class: "local-list" });
+  const detect = async (btn) => {
+    btn.disabled = true;
+    btn.textContent = "Looking…";
+    fill(localWrap, h("p", { class: "fine" }, "Checking the usual ports on this computer…"));
+    try {
+      const { items } = await post("/api/local/detect", {});
+      const have = new Set(S().connections.map((c) => c.baseUrl));
+      fill(
+        localWrap,
+        ...(items.length
+          ? items.map((it) =>
+              h(
+                "div",
+                { class: "local-item" },
+                h("div", {}, h("b", {}, it.name), h("span", { class: "muted" }, ` ${it.baseUrl}`), h("div", { class: "fine" }, it.models.length ? `${it.models.length} models: ${it.models.slice(0, 6).join(", ")}${it.models.length > 6 ? "…" : ""}` : it.needsKey ? "Running; needs its key to list models." : "Running, but no models are loaded.")),
+                have.has(it.baseUrl)
+                  ? h("span", { class: "pill ok" }, "connected")
+                  : h("button", { class: "btn sm primary", onclick: () => addPreset(it.preset, { name: it.name, baseUrl: it.baseUrl, models: it.models.length ? it.models : presets[it.preset]?.models || [] }) }, "Connect"),
+              ),
+            )
+          : [h("p", { class: "fine" }, "Nothing found. Start Ollama, LM Studio, Jan or another local model app, then try again.")]),
+      );
+    } catch (e) {
+      fill(localWrap, h("p", { class: "fine" }, e.message));
+    }
+    btn.disabled = false;
+    btn.textContent = "Detect again";
+  };
+  const detectBtn = h("button", { class: "btn", onclick: (e) => detect(e.currentTarget) }, icon("search"), "Detect models on this computer");
+
+  return [
+    section(
+      "Google AI Studio (Gemini)",
+      "Built in and required: OpenChat uses Gemini for chat (unless you pick another model) and for live voice. The key is free.",
+      row(
+        h("span", { class: "row-flex" }, "Google AI Studio key", gemStatus),
+        h("span", {}, "Get one free at ", h("a", { href: "https://aistudio.google.com/apikey", target: "_blank", rel: "noopener" }, "aistudio.google.com/apikey"), ". Stays on this computer."),
+        gemKey,
+      ),
+      showAdv() ? h("div", { class: "s-stack" }, h("div", { class: "t" }, "More Gemini models"), h("div", { class: "d" }, "The model menu already lists Gemini's current models. Add others by id here."), gemExtra) : null,
     ),
-  ];
+    section(
+      "Which model answers",
+      null,
+      defWrap,
+      toggle("model.webSearch", "Search the web for every message", "Or switch it on for one message with the globe button next to the message box. Gemini, Claude and OpenRouter use their own search; for other providers OpenChat searches and passes the results along."),
+    ),
+    section("Add a provider", "Add as many as you like. Each one's models show up in the model menu, so you can pick per chat.", tiles),
+    section("Your providers", null, connWrap),
+    section("Models on this computer", "Find model apps already running here (Ollama, LM Studio, Jan, llama.cpp, vLLM, FreeLLMAPI, TokenRouter…) and connect them in one click.", detectBtn, localWrap),
+    showAdv()
+      ? section(
+          "Advanced",
+          null,
+          text("model.maxTokens", "Max output tokens", "Upper limit for each reply.", { type: "number", number: true }),
+          text("model.temperature", "Temperature", "Empty = provider default. Ignored by models that don't accept it.", { type: "number", number: true, placeholder: "default" }),
+          toggle("model.autoTitle", "Name chats automatically"),
+          area("model.systemPromptExtra", "Extra system prompt", "Appended to OpenChat's system prompt for every chat.", { max: 4000, rows: 3 }),
+        )
+      : null,
+  ].filter(Boolean);
 }
 
 // Beginner view of the coding-helper connection: is it working, and one button to fix it.
@@ -806,11 +920,9 @@ async function agents() {
     catalog = (await get("/api/agents")).items;
   } catch {}
   let ocAgents = [];
-  let ocModels = [];
   try {
     ocAgents = ((await get("/api/opencode/agents")) || []).filter((a) => a.mode !== "subagent" && !a.hidden);
   } catch {}
-  ocModels = st.models.models.filter((m) => m.source === "opencode");
   const statusEl = h("span", { class: "pill" }, "…");
   const refresh = async () => {
     await ctx.refreshOcStatus();
@@ -833,8 +945,6 @@ async function agents() {
   );
   const agentOpts = [["", "OpenCode's default agent"], ...ocAgents.map((a) => [a.name, `${a.name}${a.description ? ` — ${a.description.slice(0, 60)}` : ""}`])];
   if (oc.agent && !agentOpts.some(([v]) => v === oc.agent)) agentOpts.push([oc.agent, oc.agent]);
-  const modelOpts = [["", "OpenCode's default model"], ...ocModels.map((m) => [m.id.replace(/^opencode:/, ""), `${m.group.replace("OpenCode · ", "")} — ${m.name}`])];
-  if (oc.model && !modelOpts.some(([v]) => v === oc.model)) modelOpts.push([oc.model, oc.model]);
   return [
     section("Connected coding agents", "OpenChat sends coding work to these agents. OpenCode is supported today; the others are on the roadmap and will appear here when their adapters land.", ...cards),
     section(
@@ -881,32 +991,7 @@ async function agents() {
       null,
       text("agents.opencode.directory", "Default project folder", "Absolute path of the project OpenCode should work in. Empty = the folder OpenCode was started in.", { placeholder: "/home/you/projects/app" }),
       select("agents.opencode.agent", "Agent for tasks", "Which OpenCode agent runs delegated work (build can edit files; plan only reads).", agentOpts),
-      select("agents.opencode.model", "Model for tasks", null, modelOpts),
-    ),
-    section(
-      "Chatting through OpenCode",
-      `OpenChat's chats run as tool-less OpenCode sessions in ${oc.chatDirectory}, kept apart from your code projects.`,
-      toggle("agents.opencode.useChatAgent", "Use the dedicated “openchat” agent", "A hidden OpenCode agent with no tools and a chat prompt. Without it, chats use OpenCode's default agent with every tool denied."),
-      row(
-        "Install the “openchat” agent",
-        "Adds the agent to OpenCode's global config through its API. Restart OpenCode if it doesn't show up.",
-        h(
-          "button",
-          {
-            class: "btn sm",
-            onclick: async () => {
-              try {
-                await post("/api/opencode/install-chat-agent");
-                toast("Installed the openchat agent in OpenCode's global config", "ok");
-              } catch (e) {
-                toast(e.message, "err", 7000);
-              }
-            },
-          },
-          "Install",
-        ),
-      ),
-      h("details", {}, h("summary", { class: "d", style: { cursor: "pointer", fontSize: "12px", color: "var(--muted)" } }, "Or add it to opencode.json yourself"), snippet(JSON.stringify({ agent: { [st.boot.chatAgent.name]: st.boot.chatAgent.config } }, null, 2))),
+      text("agents.opencode.model", "Model for tasks", "OpenCode's own model for coding jobs, as provider/model. Empty = OpenCode's default.", { placeholder: "e.g. anthropic/claude-sonnet-5-5" }),
     ),
   ];
 }
@@ -929,7 +1014,7 @@ async function live() {
     section(
       "Talk with OpenChat",
       "Press Talk and just speak. You can interrupt it any time, and it can do things for you: ask your coding helper to build or fix something, remember things, and show you results.",
-      text("live.apiKey", "Gemini API key", "Live voice uses Google Gemini. Get a free key at aistudio.google.com/apikey and paste it here. It stays on this computer.", { type: "password", placeholder: "Paste your key" }),
+      text("live.apiKey", "Google AI Studio key", "The same free key as in AI models & keys (aistudio.google.com/apikey). It stays on this computer.", { type: "password", placeholder: "Paste your key" }),
       select("live.voice", "Voice", null, voices),
       toggle("live.showCaptions", "Show captions", "Show what you and OpenChat say as text while you talk."),
     ),

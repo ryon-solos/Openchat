@@ -18,8 +18,21 @@ process.env.OPENCHAT_SUMMARY_DELAY_MS = "50";
 process.env.OPENCHAT_NO_AUTO_UPDATE = "1";
 
 // ---- fake Gemini (WebSocket Live endpoint + REST) ----
-const gemini = { setups: [], audioChunks: 0, toolResponses: [], clientContents: [], texts: [], sockets: [], dropAfterTool: 0 };
-const gserver = http.createServer((req, res) => {
+const gemini = { setups: [], audioChunks: 0, toolResponses: [], clientContents: [], texts: [], sockets: [], dropAfterTool: 0, chats: [], reply: () => "ok" };
+const gserver = http.createServer(async (req, res) => {
+  // Text chat (the default chat provider) streams from the same fake Google API.
+  const chatRoute = /^\/rest\/models\/([^/:]+):streamGenerateContent/.exec(req.url);
+  if (chatRoute) {
+    let raw = "";
+    for await (const c of req) raw += c;
+    const b = JSON.parse(raw);
+    const entry = { model: chatRoute[1], body: b, system: b.systemInstruction?.parts?.[0]?.text || "", text: (b.contents.at(-1)?.parts || []).map((p) => p.text || "").join("") };
+    const out = entry.system.startsWith("You write short titles") ? "A title" : gemini.reply(entry);
+    if (!entry.system.startsWith("You write short titles")) gemini.chats.push(entry);
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(`data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: out }] }, finishReason: "STOP" }] })}\n\n`);
+    return res.end();
+  }
   if (req.url.startsWith("/rest/models?")) {
     res.writeHead(200, { "content-type": "application/json" });
     return res.end(
@@ -190,16 +203,14 @@ test("voice: talk, the assistant starts an OpenCode job, gets interrupted, and t
 
 test("memory sync: chats get summaries that other chats and voice sessions can see", async () => {
   let n = 0;
-  oc.state.reply = (b) => (b.system?.startsWith("You write brief memory notes") ? "Robin is planning a trip to Lisbon in May and wants a budget under 800 euros." : `reply ${n++}`);
+  gemini.reply = (b) => (b.system.startsWith("You write brief memory notes") ? "Robin is planning a trip to Lisbon in May and wants a budget under 800 euros." : `reply ${n++}`);
   const r = await fetch(base + "/api/chat", { method: "POST", headers: { authorization: `Bearer ${app.token}`, "content-type": "application/json" }, body: JSON.stringify({ content: "Help me plan a trip to Lisbon in May, budget 800 euros" }) });
   const lines = (await r.text()).split("\n").filter(Boolean).map((l) => JSON.parse(l));
   const convId = lines.find((e) => e.type === "done").conversation.id;
   await waitFor(async () => (await call("GET", `/api/conversations/${convId}`)).data.summary, 5000, "summary");
-  // Background work must not leave sessions behind in OpenCode.
-  await waitFor(() => ![...oc.state.sessions.values()].some((s) => s.metadata?.openchat?.kind === "utility"), 2000, "utility session cleanup");
 
   await fetch(base + "/api/chat", { method: "POST", headers: { authorization: `Bearer ${app.token}`, "content-type": "application/json" }, body: JSON.stringify({ content: "what was my budget again?" }) }).then((x) => x.text());
-  const sys = oc.state.prompts.filter((p) => !p.body.system.startsWith("You write brief")).at(-1).body.system;
+  const sys = gemini.chats.filter((p) => !p.system.startsWith("You write brief")).at(-1).system;
   assert.match(sys, /What you know from the user's other chats/);
   assert.match(sys, /Lisbon in May and wants a budget under 800 euros/);
   const livePrompt = await app.chat.livePrompt();
@@ -249,7 +260,7 @@ test("a call Gemini drops after a function call reconnects with the conversation
 });
 
 test("widgets are shown only through show_widget", async () => {
-  oc.state.reply = () => 'Here you go.\n```openchat-action\n{"type":"show_widget","widget":"memories"}\n```';
+  gemini.reply = () => 'Here you go.\n```openchat-action\n{"type":"show_widget","widget":"memories"}\n```';
   const r = await fetch(base + "/api/chat", { method: "POST", headers: { authorization: `Bearer ${app.token}`, "content-type": "application/json" }, body: JSON.stringify({ content: "show me what you remember about me" }) });
   const lines = (await r.text()).split("\n").filter(Boolean).map((l) => JSON.parse(l));
   const msg = lines.find((e) => e.type === "done").message;

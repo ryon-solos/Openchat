@@ -25,14 +25,14 @@ test("JSONC parsing handles comments, trailing commas and slashes inside strings
 });
 
 test("config merge keeps the user's settings, is idempotent, and undo removes only OpenChat", () => {
-  const user = { theme: "tokyonight", mcp: { github: { type: "remote", url: "https://x" } }, agent: { review: { mode: "subagent" } } };
+  const user = { theme: "tokyonight", mcp: { github: { type: "remote", url: "https://x" } }, agent: { review: { mode: "subagent" }, openchat: { mode: "primary" } } };
   const once = mergeOpencodeConfig(user);
   const twice = mergeOpencodeConfig(once);
   assert.deepEqual(once, twice);
   assert.equal(once.theme, "tokyonight");
   assert.ok(once.mcp.github && once.mcp.openchat);
   assert.equal(once.mcp.openchat.command[0], process.execPath, "absolute node path survives nvm PATH differences");
-  assert.ok(once.agent.review && once.agent.openchat);
+  assert.ok(once.agent.review && !once.agent.openchat, "the old chat agent from earlier versions is cleaned up");
   const undone = mergeOpencodeConfig(once, { undo: true });
   assert.ok(!undone.mcp.openchat && !undone.agent.openchat);
   assert.ok(undone.mcp.github && undone.agent.review && undone.theme);
@@ -50,7 +50,7 @@ test("setup writes OpenCode's config (with a backup), OpenChat settings and logi
   const cfg = JSON.parse(fs.readFileSync(file, "utf8"));
   assert.equal(cfg.model, "anthropic/claude-sonnet-5-5");
   assert.equal(cfg.mcp.openchat.type, "local");
-  assert.equal(cfg.agent.openchat.permission, "deny");
+  assert.equal(cfg.agent?.openchat, undefined, "no chat agent: chat no longer runs inside OpenCode");
   assert.ok(fs.readdirSync(dir).some((f) => f.startsWith("opencode.jsonc.bak-")), "backup kept");
   if (process.platform === "linux") {
     const autostart = fs.readFileSync(path.join(process.env.XDG_CONFIG_HOME, "autostart", "openchat.desktop"), "utf8");
@@ -63,7 +63,7 @@ test("setup writes OpenCode's config (with a backup), OpenChat settings and logi
   const u = await runSetup({ undo: true, log: () => {} });
   assert.equal(u.ok, true);
   const after = JSON.parse(fs.readFileSync(file, "utf8"));
-  assert.ok(!after.mcp.openchat && !after.agent.openchat);
+  assert.ok(!after.mcp.openchat && !after.agent?.openchat);
   assert.equal(after.model, "anthropic/claude-sonnet-5-5");
   if (process.platform === "linux") assert.ok(!fs.existsSync(path.join(process.env.XDG_CONFIG_HOME, "autostart", "openchat.desktop")));
 });

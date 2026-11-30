@@ -3,10 +3,9 @@
 // results back into the conversation.
 import { newId } from "./store.js";
 import { buildSystemPrompt, buildLivePrompt, extractActions, truncate, transcript } from "./prompt.js";
-import { streamApi } from "./providers/index.js";
-import { chatViaOpenCode } from "./providers/opencode.js";
+import { streamModel, needsOwnSearch } from "./providers/index.js";
+import { searchWeb, formatResults } from "./websearch.js";
 
-const DENY_ALL = [{ permission: "*", pattern: "*", action: "deny" }];
 const SUMMARY_DELAY = Number(process.env.OPENCHAT_SUMMARY_DELAY_MS ?? 15000);
 
 const MAX_FETCH_ROUNDS = 3;
@@ -228,43 +227,19 @@ export class ChatService {
   }
 
   // One-off background completion with whatever model the user has.
-  async utilityComplete({ system, prompt }) {
+  async utilityComplete({ system, prompt, model, maxTokens = 1200, timeout = 60000 }) {
     const settings = this.getSettings();
-    let resolved = null;
+    let resolved;
     try {
-      resolved = await this.catalog.resolve(settings.model.selected);
-    } catch {}
-    if (resolved?.kind === "opencode") {
-      const oc = this.registry.opencode;
-      const directory = settings.agents.opencode.chatDirectory;
-      const session = await oc.createSession({ directory, title: "OpenChat · background", permission: DENY_ALL, metadata: { openchat: { kind: "utility" } } });
-      try {
-        const res = await oc.prompt(session.id, { parts: [{ type: "text", text: prompt }], model: { providerID: resolved.providerID, modelID: resolved.modelID }, system, tools: { "*": false } }, { directory, timeout: 120000 });
-        return (res?.parts || []).filter((p) => p.type === "text" && !p.synthetic).map((p) => p.text).join("\n");
-      } finally {
-        oc.deleteSession(session.id, directory).catch(() => {});
-      }
+      resolved = await this.catalog.resolve(model || settings.model.selected);
+    } catch {
+      return "";
     }
-    if (resolved?.kind === "api") {
-      let out = "";
-      for await (const ev of streamApi({ connection: resolved.connection, model: resolved.model, system, messages: [{ role: "user", content: prompt }], maxTokens: 800, showReasoning: false, signal: AbortSignal.timeout(60000) })) {
-        if (ev.type === "text") out += ev.text;
-      }
-      return out;
+    let out = "";
+    for await (const ev of streamModel({ resolved, settings, system, messages: [{ role: "user", content: prompt }], maxTokens, showReasoning: false, signal: AbortSignal.timeout(timeout) })) {
+      if (ev.type === "text") out += ev.text;
     }
-    if (settings.live.apiKey) {
-      const base = process.env.OPENCHAT_GEMINI_REST || "https://generativelanguage.googleapis.com/v1beta";
-      const res = await fetch(`${base}/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(settings.live.apiKey)}`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents: [{ role: "user", parts: [{ text: prompt }] }] }),
-        signal: AbortSignal.timeout(60000),
-      });
-      if (!res.ok) return "";
-      const data = await res.json();
-      return (data.candidates?.[0]?.content?.parts || []).map((p) => p.text || "").join("");
-    }
-    return "";
+    return out;
   }
 
   // ---------- sending ----------
@@ -301,13 +276,13 @@ export class ChatService {
       }
       const assistantMsg = { id: newId("msg"), role: "assistant", content: "", createdAt: Date.now(), model: null };
       out.send({ type: "start", conversation: summarize(conv), userMessage: userMsg, assistantMessage: assistantMsg });
-      await this.#generate(conv, assistantMsg, out, signal, body.model);
+      await this.#generate(conv, assistantMsg, out, signal, body.model, { webSearch: body.webSearch ?? settings.model.webSearch });
       out.send({ type: "done", message: assistantMsg, conversation: summarize(conv) });
       return conv;
     });
   }
 
-  async #generate(conv, assistantMsg, out, signal, modelOverride) {
+  async #generate(conv, assistantMsg, out, signal, modelOverride, { webSearch = false } = {}) {
     const settings = this.getSettings();
     const ctrl = new AbortController();
     const onAbort = () => ctrl.abort(signal.reason);
@@ -320,7 +295,22 @@ export class ChatService {
       conv.model = conv.model || null;
       const system = await this.systemPrompt(conv);
       const history = this.contextMessages(conv);
-      const latest = history.pop();
+      let latest = history.pop();
+      // "Search the web": providers with their own search tool use it; for the
+      // rest OpenChat searches and gives the model the results.
+      if (webSearch && latest?.role === "user" && needsOwnSearch(resolved)) {
+        const query = truncate(latest.content.replace(/<file[\s\S]*?<\/file>/g, "").trim(), 200);
+        out.send({ type: "searching", query });
+        let results = [];
+        try {
+          results = await searchWeb(query, { signal: AbortSignal.any([ctrl.signal, AbortSignal.timeout(12000)]) });
+        } catch (err) {
+          (assistantMsg.events ||= []).push({ type: "action_error", text: `web search: ${err.message}` });
+        }
+        (assistantMsg.events ||= []).push({ type: "searched", query, count: results.length });
+        if (results.length) assistantMsg.sources = results.map((r) => ({ url: r.url, title: r.title }));
+        latest = { ...latest, content: `${latest.content}\n\n${formatResults(query, results)}` };
+      } else if (webSearch) (assistantMsg.events ||= []).push({ type: "searched", query: "", native: true });
       const trace = [];
       let visible = "";
       let reasoning = "";
@@ -334,8 +324,9 @@ export class ChatService {
           system,
           history: prior,
           latest: pending,
-          roundId: `${assistantMsg.id}#r${round}`,
           signal: ctrl.signal,
+          webSearch: webSearch && round === 0,
+          assistantMsg,
           onEvent: (ev) => {
             if (ev.type === "text") roundText += ev.text;
             if (ev.type === "reasoning") reasoning += ev.text;
@@ -386,28 +377,15 @@ export class ChatService {
     if (!conv.temporary && !assistantMsg.error) this.scheduleSummary(conv.id);
   }
 
-  async #callModel({ conv, resolved, system, history, latest, roundId, signal, onEvent }) {
+  async #callModel({ resolved, system, history, latest, signal, onEvent, webSearch, assistantMsg }) {
     const settings = this.getSettings();
-    if (resolved.kind === "opencode") {
-      return chatViaOpenCode({
-        adapter: this.registry.opencode,
-        settings,
-        conv,
-        system,
-        messages: [...history, latest],
-        providerID: resolved.providerID,
-        modelID: resolved.modelID,
-        assistantId: roundId,
-        signal,
-        onEvent,
-      });
-    }
     let text = "";
     let reasoning = "";
     let usage = {};
-    for await (const ev of streamApi({
-      connection: resolved.connection,
-      model: resolved.model,
+    for await (const ev of streamModel({
+      resolved,
+      settings,
+      webSearch,
       system,
       messages: [...history, latest],
       temperature: typeof settings.model.temperature === "number" ? settings.model.temperature : undefined,
@@ -420,6 +398,8 @@ export class ChatService {
       else if (ev.type === "usage") {
         usage = { ...usage, ...ev.usage };
         continue;
+      } else if (ev.type === "sources") {
+        assistantMsg.sources = [...(assistantMsg.sources || []), ...ev.sources].slice(0, 10);
       }
       onEvent(ev);
     }
@@ -611,46 +591,32 @@ export class ChatService {
   async #autoTitle(conv, resolved) {
     const firstUser = conv.messages.find((m) => m.role === "user" || m.role === "agent");
     const fallback = heuristicTitle(firstUser?.content || "New chat");
-    const initial = await this.getConv(conv.id);
-    if (initial && initial.title === "New chat") {
-      initial.title = fallback;
-      initial.titleSource = "heuristic";
-      await this.saveConv(initial);
-    }
+    // Locked writes: an unlocked read-modify-write here could overwrite a
+    // message saved by the next turn while the title was being generated.
+    await this.update(conv.id, (c) => {
+      if (c.title === "New chat") {
+        c.title = fallback;
+        c.titleSource = "heuristic";
+      }
+    }).catch(() => {});
     let title = null;
     try {
-      if (resolved?.kind === "api") {
-        let text = "";
-        for await (const ev of streamApi({
-          connection: resolved.connection,
-          model: this.getSettings().model.titleModel?.replace(/^api:[^/]+\//, "") || resolved.model,
-          system: "You write short titles for chat conversations. Reply with the title only: 3 to 6 words, no quotes, no trailing punctuation.",
-          messages: [{ role: "user", content: `Title this conversation:\n\n${truncate(firstUser?.content || "", 1500)}` }],
-          maxTokens: 400,
-          showReasoning: false,
-          signal: AbortSignal.timeout(20000),
-        })) {
-          if (ev.type === "text") text += ev.text;
-        }
-        if (text.trim()) title = cleanTitle(text);
-      } else if (resolved?.kind === "opencode" && conv.opencodeChat?.sessionId) {
-        // OpenCode titles new sessions itself with its small model; borrow that.
-        for (const wait of [1500, 3000, 6000]) {
-          await new Promise((r) => setTimeout(r, wait));
-          const s = await this.registry.opencode.getSession(conv.opencodeChat.sessionId, this.getSettings().agents.opencode.chatDirectory);
-          if (s?.title && !/^(OpenChat ·|New session)/i.test(s.title)) {
-            title = cleanTitle(s.title);
-            break;
-          }
-        }
-      }
+      const text = await this.utilityComplete({
+        model: this.getSettings().model.titleModel || resolved?.id,
+        system: "You write short titles for chat conversations. Reply with the title only: 3 to 6 words, no quotes, no trailing punctuation.",
+        prompt: `Title this conversation:\n\n${truncate(firstUser?.content || "", 1500)}`,
+        maxTokens: 400,
+        timeout: 20000,
+      });
+      if (text.trim()) title = cleanTitle(text);
     } catch {}
-    const fresh = await this.getConv(conv.id);
-    if (title && fresh && fresh.titleSource === "heuristic" && fresh.title !== title) {
-      fresh.title = title;
-      fresh.titleSource = "model";
-      await this.saveConv(fresh);
-    }
+    if (!title) return;
+    await this.update(conv.id, (c) => {
+      if (c.titleSource === "heuristic" && c.title !== title) {
+        c.title = title;
+        c.titleSource = "model";
+      }
+    }).catch(() => {});
   }
 }
 

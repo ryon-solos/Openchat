@@ -26,7 +26,7 @@ function toAnthropicMessages(messages) {
   return out;
 }
 
-export async function* streamAnthropic({ connection, model, system, messages, temperature, maxTokens, signal, showReasoning }) {
+export async function* streamAnthropic({ connection, model, system, messages, temperature, maxTokens, signal, showReasoning, webSearch }) {
   const body = {
     model,
     max_tokens: maxTokens || 16000,
@@ -34,6 +34,7 @@ export async function* streamAnthropic({ connection, model, system, messages, te
     stream: true,
   };
   if (system) body.system = system;
+  if (webSearch) body.tools = [{ type: "web_search_20250305", name: "web_search", max_uses: 5 }];
   const headers = {
     "content-type": "application/json",
     accept: "text/event-stream",
@@ -60,6 +61,7 @@ export async function* streamAnthropic({ connection, model, system, messages, te
     throw Object.assign(new Error(`Anthropic error ${res.status}: ${msg.slice(0, 500)}`), { status: res.status });
   }
   let usage = {};
+  const sources = new Map();
   for await (const evt of parseSSE(res.body, signal)) {
     let data;
     try {
@@ -73,6 +75,7 @@ export async function* streamAnthropic({ connection, model, system, messages, te
         break;
       case "content_block_delta":
         if (data.delta?.type === "text_delta") yield { type: "text", text: data.delta.text };
+        else if (data.delta?.type === "citations_delta" && data.delta.citation?.url) sources.set(data.delta.citation.url, data.delta.citation.title || data.delta.citation.url);
         else if (data.delta?.type === "thinking_delta" && data.delta.thinking) yield { type: "reasoning", text: data.delta.thinking };
         break;
       case "message_delta":
@@ -88,6 +91,7 @@ export async function* streamAnthropic({ connection, model, system, messages, te
         throw new Error(data.error?.message || "Anthropic stream error");
     }
   }
+  if (sources.size) yield { type: "sources", sources: [...sources].slice(0, 8).map(([url, title]) => ({ url, title })) };
   yield { type: "usage", usage };
 }
 

@@ -13,7 +13,8 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { ROOT, appUrl, dataDir } from "./server/paths.js";
-import { CHAT_AGENT_CONFIG, CHAT_AGENT_NAME } from "./server/providers/opencode.js";
+// Older versions added a tool-less "openchat" chat agent to OpenCode; setup now removes it.
+const OLD_CHAT_AGENT = "openchat";
 import { normalizeSettings, applySettingsPatch } from "./server/settings.js";
 import { findOpencode } from "./server/agents/find-opencode.js";
 export { findOpencode };
@@ -65,12 +66,15 @@ export function mergeOpencodeConfig(cfg, { undo = false } = {}) {
   const next = structuredClone(cfg || {});
   if (undo) {
     if (next.mcp) delete next.mcp.openchat;
-    if (next.agent) delete next.agent[CHAT_AGENT_NAME];
+    if (next.agent) delete next.agent[OLD_CHAT_AGENT];
     return next;
   }
   next.$schema ||= "https://opencode.ai/config.json";
   next.mcp = { ...(next.mcp || {}), openchat: { type: "local", command: [process.execPath, BIN, "mcp"], enabled: true } };
-  next.agent = { ...(next.agent || {}), [CHAT_AGENT_NAME]: CHAT_AGENT_CONFIG };
+  if (next.agent) {
+    delete next.agent[OLD_CHAT_AGENT];
+    if (!Object.keys(next.agent).length) delete next.agent;
+  }
   return next;
 }
 
@@ -197,7 +201,7 @@ export async function runSetup({ undo = false, dryRun = false, loginItem = true,
       if (exists) fs.copyFileSync(cfgFile, `${cfgFile}.bak-${new Date().toISOString().replace(/[:.]/g, "-")}`);
       fs.writeFileSync(cfgFile, JSON.stringify(next, null, 2) + "\n");
     }
-    step(undo ? "Removed OpenChat from OpenCode's config" : "Connected OpenChat to OpenCode (MCP server + chat agent)", "ok", cfgFile + (exists && !dryRun ? " (backup saved next to it)" : ""));
+    step(undo ? "Removed OpenChat from OpenCode's config" : "Connected OpenChat to OpenCode (MCP server)", "ok", cfgFile + (exists && !dryRun ? " (backup saved next to it)" : ""));
   } catch (err) {
     step("OpenCode config", "fail", `${cfgFile}: ${err.message}`);
   }

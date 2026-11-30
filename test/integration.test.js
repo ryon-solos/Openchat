@@ -8,7 +8,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
-import { startMockOpenCode, startMockOpenAI } from "./mocks.js";
+import { startMockOpenCode, startMockOpenAI, startMockGemini } from "./mocks.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "openchat-test-"));
@@ -16,10 +16,11 @@ const PORT = 43100 + Math.floor(Math.random() * 800);
 process.env.OPENCHAT_HOME = home;
 process.env.OPENCHAT_PORT = String(PORT);
 
+process.env.OPENCHAT_SEARCH_URL = "http://127.0.0.1:1/unused";
 const { createApp } = await import("../src/server/index.js");
 const { applySettingsPatch } = await import("../src/server/settings.js");
 
-let oc, oa, app, base;
+let oc, oa, gm, app, base;
 
 async function waitFor(fn, ms = 6000, label = "condition") {
   const end = Date.now() + ms;
@@ -52,8 +53,10 @@ async function chat(body) {
 before(async () => {
   oc = await startMockOpenCode();
   oa = await startMockOpenAI();
+  gm = await startMockGemini();
+  process.env.OPENCHAT_GEMINI_REST = gm.url;
   app = await createApp({ port: PORT, home });
-  await app.saveSettings(applySettingsPatch(app.getSettings(), { agents: { opencode: { baseUrl: oc.url } }, delegation: { autoSummarize: true } }));
+  await app.saveSettings(applySettingsPatch(app.getSettings(), { agents: { opencode: { baseUrl: oc.url } }, delegation: { autoSummarize: true }, live: { apiKey: "AIza-test-gemini" } }));
   await app.listen();
   base = `http://127.0.0.1:${PORT}`;
   await waitFor(() => app.registry.opencode.stream.connected, 5000, "OpenCode event stream");
@@ -63,6 +66,7 @@ after(async () => {
   await app.close();
   await oc.close();
   await oa.close();
+  await gm.close();
   fs.rmSync(home, { recursive: true, force: true });
 });
 
@@ -85,44 +89,99 @@ test("rejects missing tokens, foreign Host headers and cross-origin requests", a
   assert.match(html, new RegExp(app.token));
 });
 
-test("lists OpenCode's models and chats through OpenCode with streaming", async () => {
+test("Gemini is the built-in default: models list, streaming chat, full history each turn, no OpenCode models", async () => {
+  gm.state.key = "AIza-test-gemini";
   const models = (await call("GET", "/api/models?refresh=1")).data;
-  assert.ok(models.models.some((m) => m.id === "opencode:mockprov/mock-model"));
-  assert.equal(models.opencodeDefault, "opencode:mockprov/mock-model");
+  assert.equal(models.defaultModel, "gemini/gemini-flash-latest");
+  assert.ok(models.models.some((m) => m.id === "gemini/gemini-pro-latest"), "curated Gemini models");
+  assert.ok(models.models.some((m) => m.id === "gemini/gemini-9-ultra"), "models Google lists for the key");
+  assert.ok(!models.models.some((m) => /opencode/.test(m.id)), "OpenCode's models are not used for chat");
 
-  oc.state.reply = (b) => `Hi there! You said: ${b.parts[0].text.split("\n").pop()}`;
+  gm.state.reply = ({ text }) => `Hi there! You said: ${text}`;
   const r1 = await chat({ content: "hello world" });
   assert.equal(r1.error, undefined, r1.error?.error);
   assert.equal(r1.done.message.content, "Hi there! You said: hello world");
-  assert.equal(r1.text, "Hi there! You said: hello world", "deltas from the event stream reach the client");
-  const p1 = oc.state.prompts.at(-1);
-  assert.deepEqual(p1.body.model, { providerID: "mockprov", modelID: "mock-model" });
-  assert.deepEqual(p1.body.tools, { "*": false });
-  assert.match(p1.body.system, /You are OpenChat/);
-  assert.equal(p1.directory, app.getSettings().agents.opencode.chatDirectory, "chat sessions live outside code projects");
-  const session = oc.state.sessions.get(p1.sessionId);
-  assert.deepEqual(session.permission, [{ permission: "*", pattern: "*", action: "deny" }], "chat sessions deny every tool");
+  assert.equal(r1.text, "Hi there! You said: hello world", "deltas stream to the client");
+  assert.equal(r1.done.message.model, "gemini/gemini-flash-latest");
+  assert.equal(r1.done.message.usage.input, 11);
+  assert.equal(r1.done.message.usage.output, 5);
+  const g1 = gm.last();
+  assert.equal(g1.model, "gemini-flash-latest");
+  assert.match(g1.system, /You are OpenChat/);
+  assert.equal(oc.state.prompts.length, 0, "nothing is sent to OpenCode for chat");
 
   const convId = r1.done.conversation.id;
   const r2 = await chat({ conversationId: convId, content: "second" });
-  const p2 = oc.state.prompts.at(-1);
-  assert.equal(p2.sessionId, p1.sessionId, "the OpenCode session is reused");
-  assert.equal(p2.body.parts[0].text, "second", "only the new message is sent");
+  assert.deepEqual(gm.last().body.contents.map((c) => c.role), ["user", "model", "user"], "the whole conversation goes to Gemini");
   assert.equal(r2.done.message.content, "Hi there! You said: second");
-
-  // Regenerating changes history, so OpenChat primes a fresh session with the transcript.
   const r3 = await chat({ conversationId: convId, regenerate: r2.done.message.id });
-  const p3 = oc.state.prompts.at(-1);
-  assert.notEqual(p3.sessionId, p1.sessionId);
-  assert.match(p3.body.parts[0].text, /<conversation_history>[\s\S]*hello world[\s\S]*<\/conversation_history>/);
   assert.ok(r3.done.message.content);
-  const conv = (await call("GET", `/api/conversations/${convId}`)).data;
-  assert.equal(conv.messages.length, 4);
+  assert.equal((await call("GET", `/api/conversations/${convId}`)).data.messages.length, 4);
+});
+
+test("web search: Gemini uses Google Search and returns sources; other providers get results from OpenChat's own search", async () => {
+  gm.state.grounding = [{ uri: "https://example.com/news", title: "Example News" }];
+  gm.state.reply = () => "Here is the latest.";
+  const r = await chat({ content: "what happened today?", webSearch: true });
+  assert.deepEqual(gm.last().body.tools, [{ google_search: {} }]);
+  assert.deepEqual(r.done.message.sources, [{ url: "https://example.com/news", title: "Example News" }]);
+  assert.ok(r.done.message.events.some((e) => e.type === "searched" && e.native));
+  await chat({ content: "no search this time" });
+  assert.equal(gm.last().body.tools, undefined);
+  gm.state.grounding = null;
+
+  // A provider without its own search: OpenChat searches (fake DuckDuckGo page) and passes results.
+  const http = await import("node:http");
+  const search = http.createServer((req, res) => {
+    res.writeHead(200, { "content-type": "text/html" });
+    res.end('<div><a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fnodejs.org%2Fen%2Fblog&amp;rut=x">Node.js <b>Blog</b></a><a class="result__snippet" href="#">Node 26 released &amp; more</a></div>');
+  });
+  await new Promise((r) => search.listen(0, "127.0.0.1", r));
+  process.env.OPENCHAT_SEARCH_URL = `http://127.0.0.1:${search.address().port}/html/`;
+  await call("PATCH", "/api/settings", { connections: [{ id: "srch", preset: "deepseek", kind: "openai", name: "DeepSeek", baseUrl: oa.url, apiKey: "sk-x", models: ["gpt-mock"] }] });
+  oa.state.replies = ["Node 26 is out."];
+  const r2 = await chat({ content: "latest node version?", model: "api:srch/gpt-mock", webSearch: true });
+  const sent = oa.state.requests.at(-1).messages.at(-1).content;
+  assert.match(sent, /OpenChat searched the web for "latest node version\?"/);
+  assert.match(sent, /Node\.js Blog — https:\/\/nodejs\.org\/en\/blog/);
+  assert.match(sent, /Node 26 released & more/);
+  assert.deepEqual(r2.done.message.sources, [{ url: "https://nodejs.org/en/blog", title: "Node.js Blog" }]);
+  search.closeAllConnections();
+  search.close();
+  await call("PATCH", "/api/settings", { connections: [] });
+});
+
+test("without a Google AI Studio key, chat explains how to connect", async () => {
+  const key = app.getSettings().live.apiKey;
+  await call("PATCH", "/api/settings", { live: { apiKey: "" } });
+  const r = await chat({ content: "hi" });
+  assert.match(r.done.message.error, /Google AI Studio key/);
+  await call("PATCH", "/api/settings", { live: { apiKey: key } });
+});
+
+test("providers: presets come with editable model lists, and local servers are detected", async () => {
+  const boot = (await call("GET", "/api/bootstrap")).data;
+  for (const id of ["freellmapi", "openrouter", "nvidia", "tokenrouter", "deepseek", "anthropic", "openai", "kimi", "zai"]) assert.ok(boot.apiPresets[id], id);
+  assert.equal(boot.apiPresets.freellmapi.recommended, true);
+  assert.equal(boot.apiPresets.gemini, undefined, "Gemini is built in, not an add-on");
+  const s = (await call("PATCH", "/api/settings", { connections: [{ id: "kimi1", preset: "kimi", apiKey: "sk-kimi" }] })).data;
+  assert.deepEqual(s.connections[0].models, boot.apiPresets.kimi.models, "a new provider starts with its preset models");
+  assert.equal(s.connections[0].baseUrl, "https://api.moonshot.ai/v1");
+  const m = (await call("GET", "/api/models?refresh=1")).data;
+  assert.ok(m.models.some((x) => x.id === "api:kimi1/kimi-k2.6" && x.ready));
+  await call("PATCH", "/api/settings", { connections: [] });
+
+  // The fake OpenAI API stands in for a local model server on its port.
+  const port = Number(new URL(oa.url).port);
+  const found = (await call("POST", "/api/local/detect", { ports: [{ port }] })).data.items;
+  assert.equal(found.length, 1);
+  assert.deepEqual(found[0].models, ["gpt-mock", "gpt-mock-mini"]);
+  assert.equal(found[0].baseUrl, `http://127.0.0.1:${port}/v1`);
 });
 
 test("delegation: the model writes a task, the user confirms, OpenCode runs it, the result comes back", async () => {
   let n = 0;
-  oc.state.reply = () =>
+  gm.state.reply = () =>
     n++ === 0
       ? 'I will have OpenCode fix it.\n```openchat-action\n{"type":"delegate_to_opencode","title":"Fix failing test","prompt":"Fix the failing test in src/app.js. Run npm test to verify."}\n```'
       : "OpenCode fixed src/app.js and the tests pass. Next: review the diff.";
@@ -234,13 +293,6 @@ test("/opencode direct tasks are recorded in the chat and sent verbatim", async 
   await waitFor(() => oc.state.asyncPrompts.some((p) => p.body.parts[0].text.startsWith("list the files in src")), 4000, "direct prompt");
 });
 
-test("installing the chat agent patches OpenCode's global config", async () => {
-  await call("POST", "/api/opencode/install-chat-agent");
-  const patchBody = oc.state.configPatches.at(-1);
-  assert.equal(patchBody.agent.openchat.permission, "deny");
-  assert.equal(patchBody.agent.openchat.hidden, true);
-});
-
 test("MCP server: OpenCode can read and write OpenChat over stdio", async () => {
   const child = spawn(process.execPath, [path.join(ROOT, "bin", "openchat.js"), "mcp"], {
     env: { ...process.env, OPENCHAT_HOME: home, OPENCHAT_PORT: String(PORT), OPENCHAT_AUTOSTART: "0" },
@@ -319,7 +371,7 @@ test("export contains chats and memories without raw secrets", async () => {
 });
 
 test("projects: chats inside get the project's instructions, files and sibling chats; project-only memory stays separate", async () => {
-  oc.state.reply = () => "ok";
+  gm.state.reply = () => "ok";
   await call("POST", "/api/memory", { text: "The user's cat is called Miso." });
   const p = (await call("POST", "/api/projects", { name: "Bakery site", emoji: "🍳", color: "green", instructions: "Prices are in rupees.", directory: "/tmp/bakery" })).data;
   assert.match(p.id, /^proj_/);
@@ -330,7 +382,7 @@ test("projects: chats inside get the project's instructions, files and sibling c
   const r = await chat({ content: "What's on the menu?", projectId: p.id });
   const convId = r.done.conversation.id;
   assert.equal(r.done.conversation.projectId, p.id);
-  let sys = oc.state.prompts.at(-1).body.system;
+  let sys = gm.last().system;
   assert.match(sys, /## Project: Bakery site/);
   assert.match(sys, /Prices are in rupees/);
   assert.match(sys, /<file name="menu.txt">\nCroissant 120/);
@@ -344,17 +396,17 @@ test("projects: chats inside get the project's instructions, files and sibling c
   assert.equal((await call("GET", "/api/projects")).data.items.find((x) => x.id === p.id).chatCount, 1);
 
   // Coding jobs from a project chat run in the project's folder.
-  oc.state.reply = () => 'On it.\n```openchat-action\n{"type":"delegate_to_opencode","title":"Add prices","prompt":"Add the menu prices to the site."}\n```';
+  gm.state.reply = () => 'On it.\n```openchat-action\n{"type":"delegate_to_opencode","title":"Add prices","prompt":"Add the menu prices to the site."}\n```';
   const d = await chat({ conversationId: convId, content: "add the prices to the website" });
   const task = d.events.find((e) => e.type === "task").task;
   assert.equal(task.directory, "/tmp/bakery");
   if (task.status === "awaiting_confirmation") await call("POST", `/api/tasks/${task.id}/cancel`);
 
   // Project-only memory: no saved memories, no chats from outside the project.
-  oc.state.reply = () => "ok";
+  gm.state.reply = () => "ok";
   await call("PATCH", `/api/projects/${p.id}`, { memoryMode: "project" });
   await chat({ conversationId: convId, content: "and now?" });
-  sys = oc.state.prompts.at(-1).body.system;
+  sys = gm.last().system;
   assert.doesNotMatch(sys, /Miso/);
   assert.match(sys, /project-only memory/);
 
@@ -386,7 +438,7 @@ test("memory import: parses pasted lists and JSON, previews, and skips duplicate
   assert.equal((await call("POST", "/api/memory/import", { text: "   " })).status, 400);
 });
 
-test("OpenCode not running: the model list says why, and auto-start is attempted", async () => {
+test("OpenCode not running: a coding job says why, after trying to start it", async () => {
   const net = await import("node:net");
   const free = await new Promise((r) => {
     const srv = net.createServer().listen(0, "127.0.0.1", () => {
@@ -396,10 +448,12 @@ test("OpenCode not running: the model list says why, and auto-start is attempted
   });
   await app.saveSettings(applySettingsPatch(app.getSettings(), { agents: { opencode: { baseUrl: `http://127.0.0.1:${free}`, binary: "/nonexistent/opencode-bin", autoStart: true } } }));
   app.registry.opencode.lastStartAttempt = 0;
-  const m = (await call("GET", "/api/models?refresh=1")).data;
-  const err = m.errors.find((e) => e.source === "opencode");
-  assert.equal(err.unreachable, true);
-  assert.match(err.error, new RegExp(`Nothing is answering at http://127\\.0\\.0\\.1:${free}`));
-  assert.match(err.error, /Tried to start it/);
+  const t = (await call("POST", "/api/tasks", { prompt: "do something", confirm: false })).data;
+  const failed = await waitFor(async () => {
+    const x = (await call("GET", `/api/tasks/${t.id}`)).data;
+    return x.status === "failed" && x;
+  }, 8000, "task failure");
+  assert.match(failed.error, /not reachable/);
+  assert.match(failed.error, /tried to start it: OpenCode isn't installed/);
   await app.saveSettings(applySettingsPatch(app.getSettings(), { agents: { opencode: { baseUrl: oc.url } } }));
 });

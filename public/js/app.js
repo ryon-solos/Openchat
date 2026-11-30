@@ -15,7 +15,8 @@ const S = {
   conversations: [],
   currentId: null,
   current: null,
-  models: { models: [], errors: [], opencodeDefault: null },
+  models: { models: [], errors: [], defaultModel: null },
+  webSearch: null, // null = follow Settings → Models; true/false = toggled in the composer
   modelOverride: null, // model picked for the next new chat
   temporary: false,
   delegate: false,
@@ -390,14 +391,16 @@ function renderSideFooter() {
 
 // ---------------------------------------------------------------- top bar
 function currentModelId() {
-  return S.current?.model || S.modelOverride || S.settings.model.selected || S.models.opencodeDefault || S.models.models[0]?.id || "";
+  return S.current?.model || S.modelOverride || S.settings.model.selected || S.models.defaultModel || "";
 }
 function modelLabel(id) {
   const m = S.models.models.find((x) => x.id === id);
-  if (m) return { name: m.name, src: m.source === "opencode" ? "via opencode" : m.group.replace(/^API · /, "") };
+  if (m) return { name: m.name, src: m.group };
   if (!id) return { name: "No model", src: "set one up" };
-  return { name: id.split("/").slice(1).join("/") || id, src: id.startsWith("opencode:") ? "via opencode" : "api" };
+  return { name: id.split("/").slice(1).join("/") || id, src: id.startsWith("gemini/") ? "Google AI Studio" : "" };
 }
+const aiConnected = () => !!S.settings?.live.hasKey || S.models.models.some((m) => m.ready && m.source === "api");
+const webSearchOn = () => (S.webSearch ?? !!S.settings?.model.webSearch);
 
 function renderTopbar() {
   if (!S.settings) return;
@@ -409,7 +412,7 @@ function renderTopbar() {
   fill($("topbar"), 
     h("button", { class: "icon-btn only-mobile", "aria-label": "Open sidebar", onclick: toggleSidebar }, icon("menu")),
     S.sidebarCollapsed ? h("button", { class: "icon-btn", "aria-label": "Show sidebar", title: "Show sidebar", onclick: toggleSidebar }, icon("sidebar")) : null,
-    simple() ? h("span", { class: "brand-mark topbar-brand" }, "open", h("b", {}, "chat")) : modelBtn,
+    aiConnected() ? modelBtn : h("span", { class: "brand-mark topbar-brand" }, "open", h("b", {}, "chat")),
     isTemp ? h("span", { class: "temp-pill" }, simple() ? "not saved" : "temporary") : null,
     crumbs(),
     h("span", { class: "spacer" }),
@@ -451,6 +454,7 @@ function openVoice() {
 function friendlyError(msg) {
   if (!simple()) return msg;
   const why = /Tried to start it: (.*?)(?: Start OpenCode from|$)/.exec(msg)?.[1];
+  if (/No AI is connected|Google AI Studio key/i.test(msg)) return "I can't answer yet: no AI is connected. Add your free Google AI Studio key (Settings → AI models & keys).";
   if (/No chat model available/i.test(msg))
     return why
       ? `I can't answer yet: your coding helper isn't running, and I couldn't start it. ${why}`
@@ -472,7 +476,7 @@ function modelMenu(anchor) {
   const listEl = h("div");
   const draw = () => {
     const q = filter.value.toLowerCase();
-    const models = S.models.models.filter((m) => !q || `${m.name} ${m.id} ${m.group}`.toLowerCase().includes(q));
+    const models = S.models.models.filter((m) => m.ready && (!q || `${m.name} ${m.id} ${m.group}`.toLowerCase().includes(q)));
     const cur = currentModelId();
     const nodes = [];
     let group = null;
@@ -486,22 +490,17 @@ function modelMenu(anchor) {
           "button",
           { class: `menu-item ${m.id === cur ? "selected" : ""}`, onclick: () => pickModel(m.id) },
           h("span", {}, m.name),
-          h("span", { class: "meta" }, [m.reasoning ? "think" : "", m.vision ? "vision" : ""].filter(Boolean).join(" · ")),
+          h("span", { class: "meta" }, m.local ? "local" : ""),
         ),
       );
     }
     if (!models.length) {
-      const unreachable = S.models.errors?.some((e) => e.unreachable);
       nodes.push(
         h(
           "div",
           { class: "empty" },
-          q && S.models.models.length
-            ? "No models match."
-            : S.models.errors?.length
-              ? `Couldn't load models from OpenCode. ${S.models.errors.map((e) => e.error).join(" ")}`
-              : "No models yet. Start OpenCode to use its models, or add an API key.",
-          !q && unreachable ? h("div", { class: "btn-row" }, startOpenCodeButton()) : null,
+          q ? "No models match." : "No models yet. Connect Google AI Studio (free) or add a provider.",
+          q ? null : h("div", { class: "btn-row" }, h("button", { class: "btn sm primary", onclick: () => (closePopover(), showSettings("models")) }, "Set up models")),
         ),
       );
     }
@@ -520,7 +519,7 @@ function modelMenu(anchor) {
       ...menuItems([
         { icon: "check", text: "Make current model the default", onClick: () => saveSettings({ model: { selected: currentModelId() } }).then(() => toast("Default model saved", "ok")) },
         { icon: "refresh", text: "Refresh model list", onClick: () => loadModels(true) },
-        { icon: "sliders", text: "Manage models & API keys…", onClick: () => showSettings("models") },
+        { icon: "plus", text: "Add a provider or local model…", onClick: () => showSettings("models") },
       ]),
     ),
     { className: "model-menu-pop" },
@@ -947,16 +946,8 @@ function emptyState() {
       simple() ? (name ? `Hi ${name}! What can I help with?` : "Hi! What can I help with?") : name ? `What are we working on, ${name}?` : "Chat, plan, and hand work to OpenCode.",
       S.temporary ? " This chat won't be saved." : "",
     ),
-    S.ocChecked && !S.oc.connected && S.settings.agents.opencode.enabled
-      ? h(
-          "div",
-          { class: "offline-note" },
-          h("span", { class: `dot ${S.oc.starting ? "busy" : "bad"}` }),
-          h("span", {}, S.oc.starting ? (simple() ? "Starting your coding helper…" : "Starting OpenCode…") : simple() ? "Your coding helper isn't running." : "OpenCode's server isn't running."),
-          S.oc.starting ? null : startOpenCodeButton(simple() ? "Start it" : "Start OpenCode"),
-        )
-      : null,
-    h("button", { class: "btn talk-big", onclick: openVoice }, icon("waves"), "Talk instead"),
+    aiConnected() ? null : connectGeminiCard(),
+    aiConnected() ? h("button", { class: "btn talk-big", onclick: openVoice }, icon("waves"), "Talk instead") : null,
     h(
       "div",
       { class: "starters" },
@@ -976,6 +967,43 @@ function emptyState() {
         ),
       ),
     ),
+  );
+}
+
+// First run: OpenChat needs a Google AI Studio key (free) before it can answer.
+function connectGeminiCard() {
+  const inp = h("input", { class: "input", type: "password", placeholder: "Paste your Google AI Studio key", autocomplete: "off", "aria-label": "Google AI Studio key" });
+  const go = async (e) => {
+    const key = inp.value.trim();
+    if (!key) return inp.focus();
+    const btn = e?.currentTarget;
+    if (btn) btn.disabled = true;
+    try {
+      await saveSettings({ live: { apiKey: key } });
+      await loadModels(true);
+      toast("Connected. Ask me anything!", "ok");
+      renderThread();
+      renderTopbar();
+      composerInput.focus();
+    } catch (err) {
+      toast(err.message, "err");
+      if (btn) btn.disabled = false;
+    }
+  };
+  inp.addEventListener("keydown", (e) => e.key === "Enter" && go());
+  return h(
+    "div",
+    { class: "connect-card" },
+    h("div", { class: "cc-head" }, icon("key"), h("b", {}, "One step first: connect Google AI Studio")),
+    h(
+      "p",
+      {},
+      "OpenChat runs on Google's Gemini by default. The key is free: open ",
+      h("a", { href: "https://aistudio.google.com/apikey", target: "_blank", rel: "noopener" }, "aistudio.google.com/apikey"),
+      ", press “Create API key”, copy it and paste it here. It stays on this computer.",
+    ),
+    h("div", { class: "inline-form" }, inp, h("button", { class: "btn primary", onclick: go }, "Connect")),
+    h("button", { class: "btn ghost sm", onclick: () => showSettings("models") }, "Or use another provider (OpenRouter, Claude, a local model…)"),
   );
 }
 
@@ -1080,10 +1108,27 @@ function fillAssistant(el, m, streaming = false) {
     if (e.type === "memory_forgotten") return h("span", { class: "chip" }, simple() ? "✓ Forgotten" : "memory forgotten");
     if (e.type === "memory_skipped") return h("span", { class: "chip warn", title: e.text }, simple() ? "Memory is turned off" : "memory not saved (off/temporary)");
     if (e.type === "fetched") return simple() ? null : h("span", { class: "chip" }, `fetched ${e.resource}${e.detail ? `: ${e.detail}` : ""}`);
+    if (e.type === "searched") return h("span", { class: "chip", title: e.query || "" }, icon("globe"), e.native ? "searched the web" : e.count ? `searched the web · ${e.count} results` : "web search found nothing");
+    if (e.type === "searching") return h("span", { class: "chip" }, icon("globe"), "searching the web…");
     if (e.type === "action_error") return simple() ? null : h("span", { class: "chip err", title: e.text }, "action failed");
     return null;
   });
   if (chips.some(Boolean)) parts.push(h("div", { class: "chips" }, chips));
+  if (m.sources?.length)
+    parts.push(
+      h(
+        "div",
+        { class: "sources" },
+        h("span", { class: "lbl" }, "Sources"),
+        m.sources.map((src, i) => {
+          let host = "";
+          try {
+            host = new URL(src.url).hostname.replace(/^www\./, "");
+          } catch {}
+          return h("a", { class: "source", href: src.url, target: "_blank", rel: "noopener noreferrer", title: src.title }, h("span", { class: "n" }, String(i + 1)), h("span", { class: "t" }, src.title && src.title !== src.url ? src.title : host), host ? h("span", { class: "host" }, host) : null);
+        }),
+      ),
+    );
   (m.tasks || []).forEach((id) => parts.push(taskCardFor(id)));
   (m.widgets || []).forEach((w) => parts.push(renderWidget(w)));
   if (m.error) {
@@ -1163,6 +1208,7 @@ async function send(extra = {}) {
     temporary: !S.current && !S.home && S.temporary,
     projectId: !S.current && S.home ? S.home.id : undefined,
     delegate: S.delegate && !extra.regenerate,
+    webSearch: webSearchOn(),
     ...extra,
   };
   if (!extra.regenerate && !extra.editMessageId) {
@@ -1251,6 +1297,12 @@ function handleStream(convId, messageId, evt) {
       break;
     case "notice":
       toast(evt.text);
+      break;
+    case "searching":
+      (live.msg.events ||= []).push({ type: "searching", query: evt.query });
+      break;
+    case "sources":
+      live.msg.sources = [...(live.msg.sources || []), ...evt.sources];
       break;
     case "fetch":
       (live.msg.events ||= []).push({ type: "fetched", resource: evt.action.resource, detail: evt.action.session_id || evt.action.path || evt.action.query || "" });
@@ -1697,6 +1749,21 @@ function renderComposerBar() {
   fill(composerBar, 
     h("button", { class: "icon-btn", title: "Attach files or images", "aria-label": "Attach", onclick: () => fileInput.click() }, icon("paperclip")),
     SR ? h("button", { class: `icon-btn ${recognition ? "active" : ""}`, title: "Type with your voice", "aria-label": "Dictate", onclick: toggleDictation }, icon("mic")) : null,
+    h(
+      "button",
+      {
+        class: `pill-toggle ${webSearchOn() ? "on" : ""}`,
+        title: "Search the web for up-to-date answers",
+        "aria-pressed": String(webSearchOn()),
+        onclick: () => {
+          S.webSearch = !webSearchOn();
+          renderComposerBar();
+          composerInput.focus();
+        },
+      },
+      icon("globe"),
+      h("span", {}, "Search"),
+    ),
     simple()
       ? null
       : h(
@@ -2224,7 +2291,7 @@ function onServerEvent({ type, data }) {
       applyAppearance(S.settings.appearance);
       renderComposerBar();
       renderSideFooter();
-      loadModels();
+      loadModels().then(() => !S.current && renderThread());
       break;
     case "update.applied":
       if (data.restarting) {

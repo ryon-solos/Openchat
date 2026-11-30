@@ -71,8 +71,8 @@ Optional flags:
 - `--opencode-bin=/full/path/to/opencode`: use when OpenCode is not on the PATH (for example
   it runs from a desktop app). Find it with `which opencode` / `where opencode`, or look in
   `~/.opencode/bin/`.
-- `--gemini-key=KEY`: if the user already gave you a Google Gemini API key, pass it to turn on
-  live voice. Never invent or search for a key.
+- `--gemini-key=KEY`: if the user already gave you a Google Gemini API key, pass it: it powers
+  chat and live voice. Never invent or search for a key.
 - `--no-login-item`: only if the user explicitly does not want OpenChat to start at login.
 
 **Check the JSON output.** It looks like:
@@ -107,8 +107,9 @@ Tell the user, in plain words (adapt, but keep it this simple):
 > OpenChat is set up. Open **http://127.0.0.1:4317** in your browser (it's also in your
 > app menu, and it starts by itself when you log in). Just type or press **Talk** to speak.
 > When you ask for something to be built or fixed, OpenChat asks me to do it and tells you
-> when it's done. For voice, add a free Gemini key once in Settings → Live voice
-> (get it at aistudio.google.com/apikey). Please restart OpenCode once so it connects.
+> when it's done. The first time it opens, it asks for a free Google AI Studio key (get it
+> at aistudio.google.com/apikey): that key powers chat and voice. Please restart OpenCode
+> once so it connects.
 
 Do not explain the technical details unless the user asks.
 
