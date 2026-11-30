@@ -1,0 +1,1671 @@
+import { get, post, patch, del, streamChat, subscribe } from "./api.js";
+import { h, fill, icon, toast, popover, closePopover, menuItems, confirmDialog, promptDialog, copyText, timeAgo, debounce } from "./ui.js";
+import { renderMarkdown, visibleText } from "./markdown.js";
+import { applyAppearance } from "./theme.js";
+import { openSettings } from "./settings.js";
+
+// ---------------------------------------------------------------- state
+const S = {
+  boot: null,
+  settings: null,
+  conversations: [],
+  currentId: null,
+  current: null,
+  models: { models: [], errors: [], opencodeDefault: null },
+  modelOverride: null, // model picked for the next new chat
+  temporary: false,
+  delegate: false,
+  sending: null, // { convId, ctrl }
+  live: new Map(), // assistant messageId -> { convId, raw, reasoning, el }
+  tasks: new Map(),
+  questions: [],
+  oc: { connected: false, version: null, events: false, baseUrl: "" },
+  panelOpen: localStorage.getItem("oc.panel") === "1",
+  panelTab: "tasks",
+  panelSession: null,
+  panelDir: null, // null = not chosen yet: use the configured project folder
+  sidebarCollapsed: localStorage.getItem("oc.sidebar") === "0",
+  attachments: [],
+  search: "",
+  searchResults: null,
+};
+window.__openchat = S; // handy for debugging in devtools
+
+const $ = (id) => document.getElementById(id);
+const app = $("app");
+
+// ---------------------------------------------------------------- boot
+async function init() {
+  S.boot = await get("/api/bootstrap");
+  S.settings = S.boot.settings;
+  applyAppearance(S.settings.appearance);
+  buildSidebar();
+  buildComposer();
+  renderTopbar();
+  renderThread();
+  applyLayout();
+  await Promise.all([loadConversations(), loadTasks(), loadQuestions(), refreshOcStatus()]);
+  loadModels();
+  subscribe(onServerEvent);
+  window.addEventListener("hashchange", route);
+  route();
+  setInterval(refreshOcStatus, 15000);
+}
+
+async function loadConversations() {
+  const r = await get("/api/conversations");
+  S.conversations = r.items.filter((c) => !c.temporary);
+  renderConvList();
+}
+async function loadTasks() {
+  const r = await get("/api/tasks");
+  S.tasks = new Map(r.items.map((t) => [t.id, t]));
+  renderPanel();
+  renderTopbar();
+}
+async function loadQuestions() {
+  S.questions = (await get("/api/questions")).items;
+  renderQuestions();
+}
+async function loadModels(refresh = false) {
+  try {
+    S.models = await get(`/api/models${refresh ? "?refresh=1" : ""}`);
+  } catch (e) {
+    S.models = { models: [], errors: [{ source: "app", error: e.message }] };
+  }
+  renderTopbar();
+}
+async function refreshOcStatus() {
+  const was = S.oc.connected;
+  try {
+    S.oc = await get("/api/opencode/status");
+  } catch {
+    S.oc = { connected: false };
+  }
+  const first = !S.ocChecked;
+  S.ocChecked = true;
+  if ((first || was !== S.oc.connected) && !S.current) renderThread();
+  renderSideFooter();
+  renderPanelStatus();
+}
+
+function route() {
+  const m = /^#\/c\/([a-z]+_[a-z0-9]+)$/i.exec(location.hash);
+  if (m && m[1] !== S.currentId) openConversation(m[1]);
+  else if (!m && S.currentId && !S.current?.temporary) newChat(false);
+}
+
+// ---------------------------------------------------------------- layout
+function applyLayout() {
+  app.classList.toggle("panel-open", S.panelOpen);
+  app.classList.toggle("sidebar-collapsed", S.sidebarCollapsed);
+  renderPanel();
+}
+function togglePanel(force) {
+  S.panelOpen = force ?? !S.panelOpen;
+  localStorage.setItem("oc.panel", S.panelOpen ? "1" : "0");
+  applyLayout();
+}
+function toggleSidebar() {
+  if (matchMedia("(max-width: 820px)").matches) {
+    const open = !app.classList.contains("sidebar-open");
+    app.classList.toggle("sidebar-open", open);
+    $("scrim").hidden = !open;
+  } else {
+    S.sidebarCollapsed = !S.sidebarCollapsed;
+    localStorage.setItem("oc.sidebar", S.sidebarCollapsed ? "0" : "1");
+    applyLayout();
+    renderTopbar();
+  }
+}
+$("scrim").addEventListener("click", () => {
+  app.classList.remove("sidebar-open");
+  $("scrim").hidden = true;
+});
+function closeMobileSidebar() {
+  app.classList.remove("sidebar-open");
+  $("scrim").hidden = true;
+}
+
+// ---------------------------------------------------------------- sidebar
+let convListEl, sideFooterEl, searchInput;
+function buildSidebar() {
+  searchInput = h("input", { class: "input", placeholder: "Search chats", "aria-label": "Search chats", type: "search" });
+  searchInput.addEventListener(
+    "input",
+    debounce(async () => {
+      S.search = searchInput.value.trim();
+      S.searchResults = S.search ? (await get(`/api/conversations?q=${encodeURIComponent(S.search)}`)).items.filter((c) => !c.temporary) : null;
+      renderConvList();
+    }, 220),
+  );
+  convListEl = h("nav", { class: "conv-list" });
+  sideFooterEl = h("div", { class: "side-footer" });
+  fill($("sidebar"), 
+    h(
+      "div",
+      { class: "brand" },
+      h("span", { class: "brand-mark" }, "open", h("b", {}, "chat")),
+      h("span", { class: "spacer" }),
+      h("button", { class: "icon-btn", title: "Hide sidebar", "aria-label": "Hide sidebar", onclick: toggleSidebar }, icon("sidebar")),
+    ),
+    h(
+      "div",
+      { class: "side-actions" },
+      h("button", { class: "btn", onclick: () => newChat() }, icon("plus"), "New chat", h("span", { class: "kbd" }, isMac() ? "⌘⇧O" : "Ctrl⇧O")),
+      h("div", { class: "search" }, icon("search"), searchInput),
+    ),
+    convListEl,
+    sideFooterEl,
+  );
+  renderSideFooter();
+}
+
+function groupOf(ts) {
+  const d = new Date(ts);
+  const now = new Date();
+  const day = 86400000;
+  const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  if (ts >= startToday) return "Today";
+  if (ts >= startToday - day) return "Yesterday";
+  if (ts >= startToday - 7 * day) return "Previous 7 days";
+  if (ts >= startToday - 30 * day) return "Previous 30 days";
+  return d.toLocaleString(undefined, { month: "long", year: "numeric" });
+}
+
+function renderConvList() {
+  if (!convListEl) return;
+  const list = S.searchResults ?? S.conversations.filter((c) => !c.archived);
+  if (!list.length) {
+    fill(convListEl, h("div", { class: "empty-note" }, S.search ? "No chats match." : "No chats yet."));
+    return;
+  }
+  const nodes = [];
+  const pinned = S.searchResults ? [] : list.filter((c) => c.pinned);
+  if (pinned.length) {
+    nodes.push(h("div", { class: "conv-group" }, "Pinned"));
+    pinned.forEach((c) => nodes.push(convItem(c)));
+  }
+  let last = null;
+  for (const c of list) {
+    if (pinned.includes(c)) continue;
+    const g = S.searchResults ? "Results" : groupOf(c.updatedAt);
+    if (g !== last) {
+      nodes.push(h("div", { class: "conv-group" }, g));
+      last = g;
+    }
+    nodes.push(convItem(c));
+  }
+  fill(convListEl, ...nodes);
+}
+
+function convItem(c) {
+  const menuBtn = h("button", { class: "icon-btn menu-btn", "aria-label": "Chat options", "aria-haspopup": "menu", onclick: (e) => (e.stopPropagation(), convMenu(menuBtn, c)) }, icon("dots"));
+  return h(
+    "div",
+    {
+      class: `conv-item ${c.id === S.currentId ? "active" : ""}`,
+      role: "link",
+      tabindex: "0",
+      "data-id": c.id,
+      onclick: () => (location.hash = `#/c/${c.id}`),
+      onkeydown: (e) => e.key === "Enter" && (location.hash = `#/c/${c.id}`),
+    },
+    h("span", { class: "title" }, c.title, c.snippet ? h("span", { class: "snippet" }, c.snippet) : null),
+    c.source === "opencode" ? h("span", { class: "badge-src", title: "Started by OpenCode" }, "oc") : null,
+    menuBtn,
+  );
+}
+
+function convMenu(anchor, c) {
+  popover(
+    anchor,
+    menuItems([
+      { icon: "edit", text: "Rename", onClick: () => renameConv(c) },
+      { icon: "pin", text: c.pinned ? "Unpin" : "Pin", onClick: () => patchConv(c.id, { pinned: !c.pinned }) },
+      { icon: "archive", text: c.archived ? "Unarchive" : "Archive", onClick: () => patchConv(c.id, { archived: !c.archived }) },
+      { icon: "download", text: "Export as Markdown", onClick: () => exportConv(c.id) },
+      "-",
+      { icon: "trash", text: "Delete", danger: true, onClick: () => deleteConv(c) },
+    ]),
+    { align: "end" },
+  );
+}
+
+async function renameConv(c) {
+  const title = await promptDialog({ title: "Rename chat", value: c.title });
+  if (title?.trim()) await patchConv(c.id, { title: title.trim() });
+}
+async function patchConv(id, body) {
+  const s = await patch(`/api/conversations/${id}`, body);
+  upsertConv(s);
+  if (body.archived && id === S.currentId) newChat();
+}
+async function deleteConv(c) {
+  if (!(await confirmDialog({ title: "Delete chat?", message: `"${c.title}" will be permanently deleted.`, confirmText: "Delete", danger: true }))) return;
+  await del(`/api/conversations/${c.id}`);
+  S.conversations = S.conversations.filter((x) => x.id !== c.id);
+  if (c.id === S.currentId) newChat();
+  renderConvList();
+}
+async function exportConv(id) {
+  const conv = await get(`/api/conversations/${id}`);
+  const md = [`# ${conv.title}`, ""];
+  for (const m of conv.messages) {
+    const who = m.role === "user" ? "You" : m.role === "agent" ? "OpenCode" : "OpenChat";
+    md.push(`### ${who}`, "", m.content || "", "");
+  }
+  download(`${conv.title.replace(/[^\w.-]+/g, "_").slice(0, 60) || "chat"}.md`, md.join("\n"), "text/markdown");
+}
+function upsertConv(s) {
+  if (s.temporary) return;
+  const i = S.conversations.findIndex((c) => c.id === s.id);
+  if (i >= 0) S.conversations[i] = { ...S.conversations[i], ...s };
+  else S.conversations.unshift(s);
+  S.conversations.sort((a, b) => b.updatedAt - a.updatedAt);
+  if (S.current?.id === s.id) S.current.title = s.title;
+  renderConvList();
+  renderTopbar();
+}
+
+function renderSideFooter() {
+  if (!sideFooterEl) return;
+  const active = [...S.tasks.values()].filter((t) => ["running", "starting", "waiting_input"].includes(t.status)).length;
+  const name = S.settings?.profile.nickname || "You";
+  fill(sideFooterEl, 
+    h(
+      "button",
+      { class: "side-row", onclick: () => togglePanel(true), title: S.oc.connected ? `OpenCode ${S.oc.version || ""} at ${S.oc.baseUrl}` : S.oc.error || "OpenCode not reachable" },
+      h("span", { class: `dot ${active ? "busy" : S.oc.connected ? "ok" : "bad"}` }),
+      h("span", {}, "OpenCode"),
+      h("span", { class: "sub" }, active ? `${active} running` : S.oc.connected ? "connected" : "offline"),
+    ),
+    h("button", { class: "side-row", onclick: () => showSettings() }, icon("settings"), h("span", {}, "Settings"), h("span", { class: "sub" }, isMac() ? "⌘," : "Ctrl,")),
+    h("button", { class: "side-row", onclick: () => showSettings("personalization") }, h("span", { class: "avatar" }, name.slice(0, 1).toUpperCase()), h("span", {}, name)),
+  );
+}
+
+// ---------------------------------------------------------------- top bar
+function currentModelId() {
+  return S.current?.model || S.modelOverride || S.settings.model.selected || S.models.opencodeDefault || S.models.models[0]?.id || "";
+}
+function modelLabel(id) {
+  const m = S.models.models.find((x) => x.id === id);
+  if (m) return { name: m.name, src: m.source === "opencode" ? "via opencode" : m.group.replace(/^API · /, "") };
+  if (!id) return { name: "No model", src: "set one up" };
+  return { name: id.split("/").slice(1).join("/") || id, src: id.startsWith("opencode:") ? "via opencode" : "api" };
+}
+
+function renderTopbar() {
+  if (!S.settings) return;
+  const id = currentModelId();
+  const lbl = modelLabel(id);
+  const modelBtn = h("button", { class: "model-btn", "aria-haspopup": "menu", onclick: () => modelMenu(modelBtn) }, h("span", { class: "name" }, lbl.name), h("span", { class: "src" }, lbl.src), icon("chevron"));
+  const active = [...S.tasks.values()].filter((t) => ["running", "starting", "waiting_input", "awaiting_confirmation"].includes(t.status)).length;
+  const isTemp = S.current ? S.current.temporary : S.temporary;
+  fill($("topbar"), 
+    h("button", { class: "icon-btn only-mobile", "aria-label": "Open sidebar", onclick: toggleSidebar }, icon("menu")),
+    S.sidebarCollapsed ? h("button", { class: "icon-btn", "aria-label": "Show sidebar", title: "Show sidebar", onclick: toggleSidebar }, icon("sidebar")) : null,
+    modelBtn,
+    isTemp ? h("span", { class: "temp-pill" }, "temporary") : null,
+    h("span", { class: "spacer" }),
+    S.current && !S.current.temporary ? h("span", { class: "title" }, S.current.title) : null,
+    !S.current || !S.current.messages.length
+      ? h("button", { class: `icon-btn ${S.temporary ? "active" : ""}`, title: "Temporary chat: not saved, no memory", "aria-pressed": String(S.temporary), onclick: toggleTemporary }, icon("ghost"))
+      : null,
+    h("button", { class: "icon-btn only-mobile", "aria-label": "New chat", onclick: () => newChat() }, icon("plus")),
+    h("button", { class: `icon-btn ${S.panelOpen ? "active" : ""}`, title: "OpenCode panel", "aria-label": "OpenCode panel", onclick: () => togglePanel() }, icon("terminal"), active ? h("span", { class: "badge", "aria-label": `${active} active tasks` }, String(active)) : null),
+  );
+}
+
+function toggleTemporary() {
+  S.temporary = !S.temporary;
+  toast(S.temporary ? "Temporary chat on: this chat won't be saved or use memory." : "Temporary chat off");
+  renderTopbar();
+}
+
+function modelMenu(anchor) {
+  const filter = h("input", { class: "input", placeholder: "Search models…" });
+  const listEl = h("div");
+  const draw = () => {
+    const q = filter.value.toLowerCase();
+    const models = S.models.models.filter((m) => !q || `${m.name} ${m.id} ${m.group}`.toLowerCase().includes(q));
+    const cur = currentModelId();
+    const nodes = [];
+    let group = null;
+    for (const m of models.slice(0, 400)) {
+      if (m.group !== group) {
+        nodes.push(h("div", { class: "menu-label" }, m.group));
+        group = m.group;
+      }
+      nodes.push(
+        h(
+          "button",
+          { class: `menu-item ${m.id === cur ? "selected" : ""}`, onclick: () => pickModel(m.id) },
+          h("span", {}, m.name),
+          h("span", { class: "meta" }, [m.reasoning ? "think" : "", m.vision ? "vision" : ""].filter(Boolean).join(" · ")),
+        ),
+      );
+    }
+    if (!models.length) {
+      nodes.push(
+        h(
+          "div",
+          { class: "empty" },
+          S.models.errors?.length ? `Could not load models: ${S.models.errors.map((e) => e.error).join("; ")}` : "No models yet. Start OpenCode (opencode serve) to use its models, or add an API key.",
+        ),
+      );
+    }
+    fill(listEl, ...nodes);
+  };
+  filter.addEventListener("input", draw);
+  draw();
+  popover(
+    anchor,
+    h(
+      "div",
+      { class: "model-menu" },
+      filter,
+      listEl,
+      h("div", { class: "menu-sep" }),
+      ...menuItems([
+        { icon: "check", text: "Make current model the default", onClick: () => saveSettings({ model: { selected: currentModelId() } }).then(() => toast("Default model saved", "ok")) },
+        { icon: "refresh", text: "Refresh model list", onClick: () => loadModels(true) },
+        { icon: "sliders", text: "Manage models & API keys…", onClick: () => showSettings("models") },
+      ]),
+    ),
+    { className: "model-menu-pop" },
+  );
+}
+
+async function pickModel(id) {
+  closePopover();
+  if (S.current && !S.current.temporary && S.current.messages.length) {
+    await patch(`/api/conversations/${S.current.id}`, { model: id });
+    S.current.model = id;
+  } else if (S.current) {
+    S.current.model = id;
+  }
+  S.modelOverride = id;
+  renderTopbar();
+}
+
+// ---------------------------------------------------------------- conversations
+function newChat(updateHash = true) {
+  S.currentId = null;
+  S.current = null;
+  S.modelOverride = null;
+  if (updateHash && location.hash) history.pushState(null, "", location.pathname);
+  renderThread();
+  renderTopbar();
+  renderConvList();
+  closeMobileSidebar();
+  composerInput?.focus();
+}
+
+async function openConversation(id) {
+  try {
+    const conv = await get(`/api/conversations/${id}`);
+    S.currentId = id;
+    S.current = conv;
+    S.temporary = false;
+    renderThread(true);
+    renderTopbar();
+    renderConvList();
+    closeMobileSidebar();
+  } catch (e) {
+    toast(e.message, "err");
+    newChat();
+  }
+}
+
+// ---------------------------------------------------------------- thread
+const messagesEl = $("messages");
+let threadEl = null;
+
+function nearBottom() {
+  return messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 140;
+}
+function scrollToBottom(force = false) {
+  if (force || (S.settings.general.autoScroll && nearBottom())) messagesEl.scrollTop = messagesEl.scrollHeight;
+}
+
+function renderThread(jump = false) {
+  if (!S.current || !S.current.messages.length) {
+    threadEl = null;
+    fill(messagesEl, emptyState());
+    return;
+  }
+  threadEl = h("div", { class: "thread" });
+  const msgs = S.current.messages;
+  msgs.forEach((m, i) => threadEl.append(renderMessage(m, i === msgs.length - 1)));
+  for (const [id, live] of S.live) if (live.convId === S.current.id && !msgs.some((m) => m.id === id)) threadEl.append(live.el);
+  fill(messagesEl, threadEl);
+  if (jump) messagesEl.scrollTop = messagesEl.scrollHeight;
+}
+
+function emptyState() {
+  const name = S.settings?.profile.nickname;
+  const starters = [
+    ["chat", "Explain the trade-offs between REST and GraphQL for a small team"],
+    ["opencode", "Ask OpenCode to summarize the structure of my current project"],
+    ["plan", "Help me plan a feature, then send the plan to OpenCode"],
+    ["review", "What did OpenCode change in its latest session?"],
+  ];
+  return h(
+    "div",
+    { class: "empty-state" },
+    h("div", { class: "logo" }, "open", h("b", {}, "chat")),
+    h(
+      "p",
+      {},
+      name ? `What are we working on, ${name}?` : "Chat, plan, and hand work to OpenCode.",
+      S.temporary ? " This temporary chat won't be saved." : "",
+      S.ocChecked && !S.oc.connected ? " OpenCode is offline: start it with “opencode serve”." : "",
+    ),
+    h(
+      "div",
+      { class: "starters" },
+      starters.map(([k, text]) =>
+        h(
+          "button",
+          {
+            class: "starter",
+            onclick: () => {
+              composerInput.value = text;
+              autosize();
+              composerInput.focus();
+            },
+          },
+          h("span", { class: "k" }, k),
+          text,
+        ),
+      ),
+    ),
+  );
+}
+
+function fmtTime(ts) {
+  return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+function renderMessage(m, isLast) {
+  const showTime = S.settings.appearance.showTimestamps;
+  if (m.role === "user") {
+    const actions = h(
+      "div",
+      { class: "msg-actions" },
+      h("button", { class: "icon-btn", title: "Copy", "aria-label": "Copy", onclick: () => copyText(m.content) }, icon("copy")),
+      !m.direct ? h("button", { class: "icon-btn", title: "Edit and resend", "aria-label": "Edit", onclick: () => editMessage(m, el) }, icon("edit")) : null,
+    );
+    const el = h(
+      "div",
+      { class: "msg user", "data-id": m.id },
+      h("div", { class: "who" }, "you", showTime ? h("span", { class: "time" }, fmtTime(m.createdAt)) : null, m.delegate ? h("span", { class: "chip" }, "→ opencode") : null),
+      h("div", { class: "bubble" }, m.content),
+      m.attachments?.length
+        ? h("div", { class: "attachments" }, m.attachments.map((a) => (a.kind === "image" && a.dataUrl ? h("img", { src: a.dataUrl, alt: a.name }) : h("span", { class: "chip" }, a.name))))
+        : null,
+      (m.tasks || []).map((id) => taskCardFor(id)),
+      actions,
+    );
+    return el;
+  }
+  if (m.role === "agent") {
+    const long = (m.content || "").length > 900;
+    const card = h(
+      "div",
+      { class: `agent-card ${long ? "collapsed" : ""}` },
+      h(
+        "div",
+        { class: "head" },
+        icon("terminal"),
+        h("span", {}, m.taskId ? "opencode · task result" : `${m.agent || "opencode"} · message`),
+        h("span", { style: { flex: 1 } }),
+        showTime ? h("span", {}, fmtTime(m.createdAt)) : null,
+        long ? h("button", { class: "btn ghost sm", onclick: (e) => (card.classList.toggle("collapsed"), (e.target.textContent = card.classList.contains("collapsed") ? "Show more" : "Show less")) }, "Show more") : null,
+      ),
+      h("div", { class: "body md", html: renderMarkdown(m.content) }),
+    );
+    return h("div", { class: "msg agent", "data-id": m.id }, card);
+  }
+  // assistant
+  const el = h("div", { class: `msg assistant ${isLast ? "last" : ""}`, "data-id": m.id });
+  fillAssistant(el, m);
+  return el;
+}
+
+function fillAssistant(el, m, streaming = false) {
+  const st = S.settings;
+  const parts = [];
+  parts.push(h("div", { class: "who" }, "openchat", m.model ? h("span", {}, "· " + modelLabel(m.model).name) : null, st.appearance.showTimestamps ? h("span", { class: "time" }, fmtTime(m.createdAt)) : null, m.auto ? h("span", { class: "chip" }, "auto") : null));
+  if (m.reasoning && st.appearance.showReasoning) {
+    parts.push(h("details", { class: "reasoning", open: streaming && !m.content }, h("summary", {}, streaming && !m.content ? "thinking…" : "thought process"), h("div", { class: "md", html: renderMarkdown(m.reasoning) })));
+  }
+  const content = h("div", { class: `md content ${streaming ? "cursor" : ""}`, html: renderMarkdown(m.content, { streaming }) });
+  parts.push(content);
+  const chips = (m.events || []).map((e) => {
+    if (e.type === "memory_saved") return h("span", { class: "chip ok", title: e.text }, "✓ memory saved");
+    if (e.type === "memory_forgotten") return h("span", { class: "chip" }, "memory forgotten");
+    if (e.type === "memory_skipped") return h("span", { class: "chip warn", title: e.text }, "memory not saved (off/temporary)");
+    if (e.type === "fetched") return h("span", { class: "chip" }, `fetched ${e.resource}${e.detail ? `: ${e.detail}` : ""}`);
+    if (e.type === "action_error") return h("span", { class: "chip err", title: e.text }, "action failed");
+    return null;
+  });
+  if (chips.length) parts.push(h("div", { class: "chips" }, chips));
+  (m.tasks || []).forEach((id) => parts.push(taskCardFor(id)));
+  if (m.error) {
+    parts.push(
+      h(
+        "div",
+        { class: "error-box" },
+        h("span", { class: "grow" }, m.error),
+        h("button", { class: "btn sm", onclick: () => regenerate(m) }, "Retry"),
+        /model|api key|OpenCode/i.test(m.error) ? h("button", { class: "btn sm", onclick: () => showSettings("models") }, "Settings") : null,
+      ),
+    );
+  }
+  if (m.stopped) parts.push(h("div", { class: "chips" }, h("span", { class: "chip" }, "stopped")));
+  if (!streaming) {
+    const usage = st.appearance.showTokenUsage && m.usage ? `${m.usage.input || 0}→${m.usage.output || 0} tok${m.usage.cost ? ` · $${m.usage.cost.toFixed(4)}` : ""}` : "";
+    parts.push(
+      h(
+        "div",
+        { class: "msg-actions" },
+        h("button", { class: "icon-btn", title: "Copy", "aria-label": "Copy", onclick: () => copyText(visibleText(m.content)) }, icon("copy")),
+        h("button", { class: "icon-btn", title: "Regenerate", "aria-label": "Regenerate", onclick: () => regenerate(m) }, icon("refresh")),
+        "speechSynthesis" in window ? h("button", { class: "icon-btn", title: "Read aloud", "aria-label": "Read aloud", onclick: () => speak(m.content) }, icon("speaker")) : null,
+        usage ? h("span", { class: "meta" }, usage) : null,
+      ),
+    );
+  }
+  fill(el, ...parts);
+}
+
+function speak(text) {
+  if (speechSynthesis.speaking) return speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(visibleText(text).replace(/[#*_`>|]/g, ""));
+  const v = speechSynthesis.getVoices().find((x) => x.name === S.settings.general.voice.name);
+  if (v) u.voice = v;
+  u.rate = S.settings.general.voice.rate || 1;
+  speechSynthesis.speak(u);
+}
+
+function editMessage(m, el) {
+  const ta = h("textarea", { class: "textarea" }, m.content);
+  const bubble = el.querySelector(".bubble");
+  const box = h(
+    "div",
+    {},
+    ta,
+    h(
+      "div",
+      { style: { display: "flex", gap: "6px", marginTop: "6px", justifyContent: "flex-end" } },
+      h("button", { class: "btn sm", onclick: () => renderThread() }, "Cancel"),
+      h("button", { class: "btn primary sm", onclick: () => send({ editMessageId: m.id, content: ta.value }) }, "Send"),
+    ),
+  );
+  bubble.replaceWith(box);
+  ta.focus();
+}
+
+function regenerate(m) {
+  send({ regenerate: m.id });
+}
+
+// ---------------------------------------------------------------- sending & streaming
+async function send(extra = {}) {
+  if (S.sending) return;
+  let content = extra.content ?? composerInput.value;
+  const attachments = S.attachments;
+  if (!extra.regenerate && !extra.editMessageId) {
+    const textFiles = attachments.filter((a) => a.kind === "text");
+    for (const f of textFiles) content += `\n\n<file name="${f.name}">\n${f.text}\n</file>`;
+    if (!content.trim() && !attachments.length) return;
+  }
+  const body = {
+    conversationId: S.current?.id,
+    content,
+    attachments: attachments.filter((a) => a.kind === "image").map(({ kind, name, mime, dataUrl, size }) => ({ kind, name, mime, dataUrl, size })),
+    model: currentModelId() || undefined,
+    temporary: !S.current && S.temporary,
+    delegate: S.delegate && !extra.regenerate,
+    ...extra,
+  };
+  if (!extra.regenerate && !extra.editMessageId) {
+    composerInput.value = "";
+    S.attachments = [];
+    renderAttachments();
+    autosize();
+  }
+  const ctrl = new AbortController();
+  S.sending = { ctrl };
+  updateSendButton();
+  let assistantId = null;
+  try {
+    await streamChat(
+      body,
+      (evt) => {
+        if (evt.type === "start") {
+          assistantId = evt.assistantMessage.id;
+          onStart(evt, extra);
+        } else handleStream(S.current?.id, assistantId, evt);
+      },
+      ctrl.signal,
+    );
+  } catch (e) {
+    if (e.name !== "AbortError") toast(e.message, "err");
+  } finally {
+    S.sending = null;
+    updateSendButton();
+    if (S.delegate) {
+      S.delegate = false;
+      renderComposerBar();
+    }
+  }
+}
+
+function onStart(evt, hint = {}) {
+  const conv = evt.conversation;
+  if (!S.current || S.current.id !== conv.id) {
+    S.current = { ...conv, messages: [] };
+    S.currentId = conv.id;
+    if (!conv.temporary) history.replaceState(null, "", `#/c/${conv.id}`);
+  }
+  S.current.temporary = conv.temporary;
+  // Mirror what the server did: regenerate keeps history up to the prompt,
+  // edit replaces the edited message and drops everything after it.
+  const msgs = S.current.messages;
+  const idx = msgs.findIndex((m) => m.id === evt.userMessage.id);
+  if (idx >= 0) S.current.messages = msgs.slice(0, idx + 1);
+  else {
+    const e = hint.editMessageId ? msgs.findIndex((m) => m.id === hint.editMessageId) : -1;
+    if (e >= 0) S.current.messages = msgs.slice(0, e);
+    S.current.messages.push(evt.userMessage);
+  }
+  upsertConv(conv);
+  startLive(conv.id, evt.assistantMessage);
+  renderThread();
+  renderTopbar();
+  scrollToBottom(true);
+}
+
+function startLive(convId, msg) {
+  const el = h("div", { class: "msg assistant last", "data-id": msg.id });
+  const live = { convId, msg: { ...msg, content: "", reasoning: "" }, el, pending: false };
+  S.live.set(msg.id, live);
+  fillAssistant(el, live.msg, true);
+  if (threadEl && S.current?.id === convId) {
+    threadEl.querySelectorAll(".msg.last").forEach((x) => x.classList.remove("last"));
+    threadEl.append(el);
+  }
+  return live;
+}
+
+function handleStream(convId, messageId, evt) {
+  let live = S.live.get(messageId);
+  if (!live) {
+    if (evt.type !== "start") return;
+    live = startLive(convId, evt.assistantMessage);
+  }
+  switch (evt.type) {
+    case "text":
+      live.msg.content += evt.text;
+      break;
+    case "reasoning":
+      live.msg.reasoning += evt.text;
+      break;
+    case "notice":
+      toast(evt.text);
+      break;
+    case "fetch":
+      (live.msg.events ||= []).push({ type: "fetched", resource: evt.action.resource, detail: evt.action.session_id || evt.action.path || evt.action.query || "" });
+      break;
+    case "task":
+      S.tasks.set(evt.task.id, evt.task);
+      (live.msg.tasks ||= []).push(evt.task.id);
+      renderPanel();
+      break;
+    case "events":
+      live.msg.events = evt.events;
+      break;
+    case "error":
+      live.msg.error = evt.error;
+      break;
+    case "done": {
+      S.live.delete(messageId);
+      const final = evt.message;
+      if (S.current?.id === live.convId) {
+        S.current.messages = S.current.messages.filter((m) => m.id !== final.id);
+        S.current.messages.push(final);
+        const el = h("div", { class: "msg assistant last", "data-id": final.id });
+        fillAssistant(el, final);
+        if (live.el.isConnected) live.el.replaceWith(el);
+        else renderThread();
+      }
+      if (evt.conversation) upsertConv(evt.conversation);
+      scrollToBottom();
+      return;
+    }
+  }
+  if (!live.pending) {
+    live.pending = true;
+    requestAnimationFrame(() => {
+      live.pending = false;
+      if (S.live.has(messageId)) {
+        fillAssistant(live.el, live.msg, true);
+        scrollToBottom();
+      }
+    });
+  }
+}
+
+async function stopGenerating() {
+  if (S.current) await post("/api/chat/stop", { conversationId: S.current.id }).catch(() => {});
+  S.sending?.ctrl.abort();
+}
+
+// ---------------------------------------------------------------- task cards
+function taskCardFor(id, compact = false) {
+  const t = S.tasks.get(id);
+  if (!t) {
+    const ph = h("div", { class: "task-card", "data-task-id": id, "data-compact": compact ? "1" : "0" }, h("div", { class: "t-body" }, h("span", { class: "t-meta" }, `task ${id}…`)));
+    get(`/api/tasks/${id}`)
+      .then((task) => {
+        S.tasks.set(id, task);
+        updateTaskCards(task);
+      })
+      .catch(() => {});
+    return ph;
+  }
+  return renderTaskCard(t, { compact });
+}
+
+const STATUS_LABEL = {
+  awaiting_confirmation: "needs your OK",
+  starting: "starting",
+  running: "running",
+  waiting_input: "needs input",
+  completed: "done",
+  failed: "failed",
+  cancelled: "cancelled",
+};
+
+function renderTaskCard(t, { compact = false, inPanel = false } = {}) {
+  const body = [];
+  const meta = [t.directory ? `📁 ${t.directory}` : "📁 OpenCode's folder", t.sessionId ? `session ${t.sessionId.slice(0, 14)}…` : null, timeAgo(t.createdAt)].filter(Boolean);
+  body.push(h("div", { class: "t-meta" }, meta.map((x) => h("span", {}, x))));
+
+  if (t.status === "awaiting_confirmation" && !compact) {
+    const ta = h("textarea", { class: "t-prompt", "aria-label": "Prompt for OpenCode" }, t.prompt);
+    const dir = h("input", { class: "input", value: t.directory || "", placeholder: S.settings.agents.opencode.directory || "Project folder (empty = OpenCode's current folder)" });
+    body.push(h("div", { class: "t-meta" }, "Review the prompt OpenChat wrote for OpenCode. You can edit it before sending."));
+    body.push(ta, h("div", { class: "field" }, h("label", {}, "Project folder"), dir));
+    body.push(
+      h(
+        "div",
+        { class: "t-actions" },
+        h(
+          "button",
+          {
+            class: "btn primary",
+            onclick: async (e) => {
+              e.target.disabled = true;
+              try {
+                await patch(`/api/tasks/${t.id}`, { prompt: ta.value, directory: dir.value.trim() });
+                await post(`/api/tasks/${t.id}/start`);
+              } catch (err) {
+                toast(err.message, "err");
+                e.target.disabled = false;
+              }
+            },
+          },
+          icon("play"),
+          "Send to OpenCode",
+        ),
+        h("button", { class: "btn", onclick: () => post(`/api/tasks/${t.id}/cancel`).catch((e) => toast(e.message, "err")) }, "Cancel"),
+      ),
+    );
+  } else if (!compact || inPanel) {
+    if (t.progress?.length) {
+      body.push(
+        h(
+          "div",
+          { class: "t-progress" },
+          t.progress.slice(-8).map((p) => {
+            const cls = p.status === "completed" ? "ok" : p.status === "error" ? "err" : "run";
+            const mark = p.status === "completed" ? "✓" : p.status === "error" ? "✗" : "•";
+            return h("div", { class: "row" }, h("span", { class: `st ${cls}` }, mark), h("span", {}, `${p.tool}${p.title ? ` ${p.title}` : ""}`));
+          }),
+        ),
+      );
+    }
+    if (t.liveText && ["running", "waiting_input"].includes(t.status)) body.push(h("div", { class: "t-meta" }, t.liveText.slice(-280)));
+    if (t.lastRetry && t.status === "running") body.push(h("div", { class: "warn-note" }, `Retrying: ${t.lastRetry}`));
+    for (const p of t.pendingPermissions || []) body.push(permissionBlock(t, p));
+    for (const q of t.pendingQuestions || []) body.push(nativeQuestionBlock(t, q));
+    if (t.error) body.push(h("div", { class: "error-box" }, h("span", { class: "grow" }, t.error)));
+    if (t.report) body.push(h("div", { class: "t-report" }, h("div", { class: "t-meta" }, `reported by OpenCode · ${t.report.status}`), h("div", { class: "md", html: renderMarkdown(t.report.summary + (t.report.details ? `\n\n${t.report.details}` : "")) })));
+    if (t.result) {
+      if (t.result.files?.length)
+        body.push(
+          h(
+            "div",
+            { class: "t-files" },
+            t.result.files.map((f) => h("div", {}, `${f.status === "added" ? "A" : f.status === "deleted" ? "D" : "M"} ${f.file} `, h("span", { class: "add" }, `+${f.additions}`), " ", h("span", { class: "del" }, `-${f.deletions}`))),
+          ),
+        );
+      if (t.result.text && !compact) body.push(h("div", { class: "t-result clamp md", html: renderMarkdown(t.result.text) }));
+    }
+    if (!compact) body.push(h("details", {}, h("summary", { class: "t-meta", style: { cursor: "pointer" } }, "prompt sent to OpenCode"), h("div", { class: "t-prompt" }, t.prompt)));
+    const actions = [];
+    if (["running", "starting", "waiting_input"].includes(t.status)) actions.push(h("button", { class: "btn sm danger", onclick: () => post(`/api/tasks/${t.id}/cancel`).catch((e) => toast(e.message, "err")) }, icon("stop"), "Stop"));
+    if (t.status === "failed") actions.push(h("button", { class: "btn sm", onclick: () => post(`/api/tasks/${t.id}/start`).catch((e) => toast(e.message, "err")) }, icon("refresh"), "Retry"));
+    if (inPanel && t.conversationId) actions.push(h("button", { class: "btn sm ghost", onclick: () => (location.hash = `#/c/${t.conversationId}`) }, "Open chat"));
+    if (actions.length) body.push(h("div", { class: "t-actions" }, actions));
+    if (["completed", "failed", "cancelled"].includes(t.status) && t.sessionId && !compact) {
+      const inp = h("input", { class: "input", placeholder: "Follow up in the same OpenCode session…" });
+      const go = async () => {
+        if (!inp.value.trim()) return;
+        try {
+          const nt = await post(`/api/tasks/${t.id}/follow-up`, { text: inp.value.trim() });
+          S.tasks.set(nt.id, nt);
+          inp.value = "";
+          toast("Follow-up sent to OpenCode", "ok");
+          renderPanel();
+        } catch (e) {
+          toast(e.message, "err");
+        }
+      };
+      inp.addEventListener("keydown", (e) => e.key === "Enter" && go());
+      body.push(h("div", { class: "followup" }, inp, h("button", { class: "btn sm", onclick: go }, "Send")));
+    }
+  }
+  return h(
+    "div",
+    { class: "task-card", "data-task-id": t.id, "data-compact": compact ? "1" : "0", "data-panel": inPanel ? "1" : "0" },
+    h("div", { class: "t-head" }, h("span", { class: "t-agent" }, t.agentId), h("span", { class: "t-title", title: t.title }, t.title), h("span", { class: `status ${t.status}` }, STATUS_LABEL[t.status] || t.status)),
+    h("div", { class: "t-body" }, body),
+  );
+}
+
+function permissionBlock(t, p) {
+  const detail = p.metadata?.command || p.metadata?.filepath || p.metadata?.path || (p.patterns || []).join(", ");
+  const reply = (r) => post(`/api/tasks/${t.id}/permission`, { requestId: p.id, reply: r }).catch((e) => toast(e.message, "err"));
+  return h(
+    "div",
+    { class: "t-perm" },
+    h("div", {}, h("b", {}, "OpenCode asks permission: "), p.title || p.permission),
+    detail ? h("code", { class: "mono", style: { fontSize: "12px", whiteSpace: "pre-wrap" } }, detail) : null,
+    h("div", { class: "t-actions" }, h("button", { class: "btn sm primary", onclick: () => reply("once") }, "Allow once"), h("button", { class: "btn sm", onclick: () => reply("always") }, "Always allow"), h("button", { class: "btn sm danger", onclick: () => reply("reject") }, "Reject")),
+  );
+}
+
+function nativeQuestionBlock(t, q) {
+  const selections = q.questions.map(() => new Set());
+  const customs = q.questions.map(() => h("input", { class: "input", placeholder: "Or type an answer…" }));
+  const blocks = q.questions.map((qq, i) =>
+    h(
+      "div",
+      { style: { display: "grid", gap: "6px" } },
+      h("div", {}, h("b", {}, qq.header ? `${qq.header}: ` : ""), qq.question),
+      h(
+        "div",
+        { class: "t-actions" },
+        (qq.options || []).map((o) => {
+          const b = h(
+            "button",
+            {
+              class: "btn sm",
+              title: o.description || "",
+              onclick: () => {
+                if (!qq.multiple) {
+                  selections[i].clear();
+                  b.parentElement.querySelectorAll("button").forEach((x) => x.classList.remove("primary"));
+                }
+                if (selections[i].has(o.label)) selections[i].delete(o.label);
+                else selections[i].add(o.label);
+                b.classList.toggle("primary", selections[i].has(o.label));
+              },
+            },
+            o.label,
+          );
+          return b;
+        }),
+      ),
+      qq.custom !== false ? customs[i] : null,
+    ),
+  );
+  return h(
+    "div",
+    { class: "t-perm" },
+    h("div", { class: "t-meta" }, "OpenCode has a question"),
+    blocks,
+    h(
+      "div",
+      { class: "t-actions" },
+      h(
+        "button",
+        {
+          class: "btn sm primary",
+          onclick: () => {
+            const answers = q.questions.map((_, i) => (customs[i].value.trim() ? [...selections[i], customs[i].value.trim()] : [...selections[i]]));
+            post(`/api/tasks/${t.id}/question`, { requestId: q.id, answers }).catch((e) => toast(e.message, "err"));
+          },
+        },
+        "Answer",
+      ),
+      h("button", { class: "btn sm", onclick: () => post(`/api/tasks/${t.id}/question`, { requestId: q.id, answers: null }).catch((e) => toast(e.message, "err")) }, "Dismiss"),
+    ),
+  );
+}
+
+function updateTaskCards(task) {
+  document.querySelectorAll(`[data-task-id="${task.id}"]`).forEach((el) => {
+    if (el.contains(document.activeElement) && el.querySelector("textarea, input") && task.status === "awaiting_confirmation") return;
+    el.replaceWith(renderTaskCard(task, { compact: el.dataset.compact === "1", inPanel: el.dataset.panel === "1" }));
+  });
+}
+
+// ---------------------------------------------------------------- composer
+let composerInput, composerEl, composerBar, attachEl, questionsEl, fileInput, slashEl;
+const SLASH = [
+  ["/opencode", "Send the text straight to OpenCode as a task (no rewriting)"],
+  ["/delegate", "Ask OpenChat to write a detailed prompt and send it to OpenCode"],
+  ["/sessions", "Show OpenCode sessions"],
+  ["/memory", "Save a memory: /memory I prefer pnpm"],
+  ["/new", "Start a new chat"],
+  ["/temp", "Toggle temporary chat"],
+  ["/settings", "Open settings"],
+];
+
+function buildComposer() {
+  composerInput = h("textarea", { rows: 1, placeholder: "Message OpenChat…  (/ for commands)", "aria-label": "Message" });
+  composerInput.addEventListener("input", () => {
+    autosize();
+    renderSlash();
+    updateSendButton();
+  });
+  composerInput.addEventListener("keydown", onComposerKey);
+  composerInput.addEventListener("paste", (e) => {
+    const files = [...(e.clipboardData?.files || [])];
+    if (files.length) {
+      e.preventDefault();
+      addFiles(files);
+    }
+  });
+  fileInput = h("input", { type: "file", multiple: true, hidden: true, onchange: () => (addFiles([...fileInput.files]), (fileInput.value = "")) });
+  attachEl = h("div", { class: "attach-list" });
+  questionsEl = h("div", { class: "questions" });
+  composerBar = h("div", { class: "bar" });
+  slashEl = h("div", { class: "slash-menu" });
+  composerEl = h("div", { class: "composer" }, composerInput, composerBar);
+  composerEl.addEventListener("dragover", (e) => e.preventDefault());
+  composerEl.addEventListener("drop", (e) => {
+    e.preventDefault();
+    addFiles([...(e.dataTransfer?.files || [])]);
+  });
+  fill($("composer-wrap"), 
+    h(
+      "div",
+      { class: "composer-inner" },
+      questionsEl,
+      attachEl,
+      h("div", { class: "composer-rel" }, slashEl, composerEl),
+      fileInput,
+      h("div", { class: "disclaimer" }, "OpenChat can make mistakes. OpenCode edits files on your machine: review what it does."),
+    ),
+  );
+  renderComposerBar();
+}
+
+let sendBtn, recognition = null;
+function renderComposerBar() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  sendBtn = h("button", { class: "send-btn", "aria-label": "Send", onclick: () => (S.sending ? stopGenerating() : onSubmit()) });
+  fill(composerBar, 
+    h("button", { class: "icon-btn", title: "Attach files or images", "aria-label": "Attach", onclick: () => fileInput.click() }, icon("paperclip")),
+    SR ? h("button", { class: `icon-btn ${recognition ? "active" : ""}`, title: "Dictate", "aria-label": "Dictate", onclick: toggleDictation }, icon("mic")) : null,
+    h(
+      "button",
+      {
+        class: `delegate-toggle ${S.delegate ? "on" : ""}`,
+        title: "OpenChat writes a detailed prompt and sends it to OpenCode",
+        "aria-pressed": String(S.delegate),
+        onclick: () => {
+          S.delegate = !S.delegate;
+          renderComposerBar();
+          composerInput.focus();
+        },
+      },
+      icon("arrowRight"),
+      "opencode",
+    ),
+    h("span", { class: "spacer" }),
+    h("span", { class: "hint" }, S.settings.general.sendOnEnter ? "⏎ send · ⇧⏎ newline" : `${isMac() ? "⌘" : "Ctrl"}⏎ send`),
+    sendBtn,
+  );
+  composerEl.classList.toggle("delegate", S.delegate);
+  composerInput.placeholder = S.delegate ? "Describe what OpenCode should do. OpenChat will write the detailed prompt…" : "Message OpenChat…  (/ for commands)";
+  updateSendButton();
+}
+
+function updateSendButton() {
+  if (!sendBtn) return;
+  fill(sendBtn, icon(S.sending ? "stop" : "send"));
+  sendBtn.disabled = !S.sending && !composerInput.value.trim() && !S.attachments.length;
+  sendBtn.setAttribute("aria-label", S.sending ? "Stop generating" : "Send");
+}
+
+function autosize() {
+  composerInput.style.height = "auto";
+  composerInput.style.height = Math.min(composerInput.scrollHeight, innerHeight * 0.4) + "px";
+}
+
+function onComposerKey(e) {
+  if (slashEl.childElementCount && (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && composerInput.value.trim().split(/\s/).length === 1 && composerInput.value.startsWith("/")))) {
+    const first = slashEl.querySelector(".menu-item");
+    if (first && !SLASH.some(([c]) => c === composerInput.value.trim())) {
+      e.preventDefault();
+      first.click();
+      return;
+    }
+  }
+  const mod = e.metaKey || e.ctrlKey;
+  if (e.key === "Enter" && !e.isComposing) {
+    if ((S.settings.general.sendOnEnter && !e.shiftKey && !mod) || (!S.settings.general.sendOnEnter && mod)) {
+      e.preventDefault();
+      if (!S.sending) onSubmit();
+    }
+  }
+  if (e.key === "ArrowUp" && !composerInput.value && S.current) {
+    const lastUser = [...S.current.messages].reverse().find((m) => m.role === "user" && !m.direct);
+    if (lastUser) {
+      e.preventDefault();
+      const el = threadEl?.querySelector(`[data-id="${lastUser.id}"]`);
+      if (el) editMessage(lastUser, el);
+    }
+  }
+}
+
+function renderSlash() {
+  const v = composerInput.value;
+  if (!v.startsWith("/") || v.includes("\n") || v.includes(" ")) return fill(slashEl);
+  const items = SLASH.filter(([c]) => c.startsWith(v));
+  fill(slashEl, 
+    items.length
+      ? h(
+          "div",
+          { class: "popover", style: { position: "static", maxHeight: "260px" } },
+          items.map(([c, d]) =>
+            h(
+              "button",
+              {
+                class: "menu-item",
+                onclick: () => {
+                  composerInput.value = c + " ";
+                  fill(slashEl);
+                  composerInput.focus();
+                  updateSendButton();
+                },
+              },
+              h("span", { class: "mono" }, c),
+              h("span", { class: "meta" }, d),
+            ),
+          ),
+        )
+      : "",
+  );
+}
+
+async function onSubmit() {
+  const v = composerInput.value.trim();
+  fill(slashEl);
+  if (v.startsWith("/")) {
+    const [cmd, ...restParts] = v.split(" ");
+    const rest = restParts.join(" ").trim();
+    const clear = () => {
+      composerInput.value = "";
+      autosize();
+      updateSendButton();
+    };
+    switch (cmd) {
+      case "/opencode":
+        if (!rest) return toast("Usage: /opencode <what OpenCode should do>");
+        clear();
+        return directTask(rest);
+      case "/delegate":
+        if (!rest) return toast("Usage: /delegate <what you want done>");
+        S.delegate = true;
+        composerInput.value = rest;
+        renderComposerBar();
+        return send();
+      case "/sessions":
+        clear();
+        S.panelTab = "sessions";
+        return togglePanel(true);
+      case "/memory":
+        if (!rest) return showSettings("memory");
+        clear();
+        await post("/api/memory", { text: rest });
+        return toast("Memory saved", "ok");
+      case "/new":
+        clear();
+        return newChat();
+      case "/temp":
+        clear();
+        newChat();
+        return toggleTemporary();
+      case "/settings":
+        clear();
+        return showSettings();
+    }
+  }
+  send();
+}
+
+async function directTask(prompt) {
+  try {
+    const r = await post("/api/tasks/direct", { prompt, conversationId: S.current?.id, temporary: !S.current && S.temporary });
+    S.tasks.set(r.task.id, r.task);
+    if (!S.current || S.current.id !== r.conversation.id) {
+      history.replaceState(null, "", `#/c/${r.conversation.id}`);
+    }
+    await openConversation(r.conversation.id);
+    renderPanel();
+  } catch (e) {
+    toast(e.message, "err");
+  }
+}
+
+async function addFiles(files) {
+  for (const f of files) {
+    if (f.type.startsWith("image/")) {
+      if (f.size > 8 * 1024 * 1024) {
+        toast(`${f.name} is larger than 8 MB`, "err");
+        continue;
+      }
+      const dataUrl = await new Promise((r) => {
+        const fr = new FileReader();
+        fr.onload = () => r(fr.result);
+        fr.readAsDataURL(f);
+      });
+      S.attachments.push({ kind: "image", name: f.name, mime: f.type, dataUrl, size: f.size });
+    } else {
+      if (f.size > 512 * 1024) {
+        toast(`${f.name}: only text files up to 512 KB can be attached`, "err");
+        continue;
+      }
+      const text = await f.text();
+      if (/\u0000/.test(text.slice(0, 2000))) {
+        toast(`${f.name} looks binary; attach text files or images`, "err");
+        continue;
+      }
+      S.attachments.push({ kind: "text", name: f.name, text, size: f.size });
+    }
+  }
+  renderAttachments();
+  updateSendButton();
+}
+
+function renderAttachments() {
+  fill(attachEl, 
+    ...S.attachments.map((a, i) =>
+      h(
+        "span",
+        { class: "chip" },
+        a.kind === "image" ? "🖼 " : "📄 ",
+        a.name,
+        h(
+          "button",
+          {
+            "aria-label": `Remove ${a.name}`,
+            onclick: () => {
+              S.attachments.splice(i, 1);
+              renderAttachments();
+              updateSendButton();
+            },
+          },
+          "×",
+        ),
+      ),
+    ),
+  );
+}
+
+function toggleDictation() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (recognition) {
+    recognition.stop();
+    recognition = null;
+    return renderComposerBar();
+  }
+  recognition = new SR();
+  recognition.continuous = true;
+  recognition.interimResults = false;
+  if (S.settings.general.dictationLanguage) recognition.lang = S.settings.general.dictationLanguage;
+  recognition.onresult = (e) => {
+    for (let i = e.resultIndex; i < e.results.length; i++) if (e.results[i].isFinal) composerInput.value += (composerInput.value ? " " : "") + e.results[i][0].transcript.trim();
+    autosize();
+    updateSendButton();
+  };
+  recognition.onerror = (e) => toast(`Dictation: ${e.error}`, "err");
+  recognition.onend = () => {
+    recognition = null;
+    renderComposerBar();
+  };
+  recognition.start();
+  renderComposerBar();
+}
+
+// questions OpenCode asks through MCP (openchat_ask_user)
+function renderQuestions() {
+  if (!questionsEl) return;
+  fill(questionsEl, 
+    ...S.questions.map((q) => {
+      const inp = h("input", { class: "input", placeholder: "Type your answer…" });
+      const answer = (a) => post(`/api/questions/${q.id}/answer`, { answer: a }).catch((e) => toast(e.message, "err"));
+      inp.addEventListener("keydown", (e) => e.key === "Enter" && inp.value.trim() && answer(inp.value.trim()));
+      return h(
+        "div",
+        { class: "question-card" },
+        h("div", { class: "q" }, h("b", {}, `${q.from} asks`), q.question),
+        q.options.length ? h("div", { class: "row" }, q.options.map((o) => h("button", { class: "btn sm", onclick: () => answer(o) }, o))) : null,
+        h("div", { class: "row" }, inp, h("button", { class: "btn sm primary", onclick: () => inp.value.trim() && answer(inp.value.trim()) }, "Answer"), h("button", { class: "btn sm ghost", onclick: () => answer(null) }, "Dismiss")),
+      );
+    }),
+  );
+}
+
+// ---------------------------------------------------------------- OpenCode panel
+let panelStatusEl, panelBodyEl;
+function renderPanel() {
+  const panel = $("panel");
+  if (!S.panelOpen) {
+    fill(panel);
+    panelStatusEl = panelBodyEl = null;
+    return;
+  }
+  const tasks = [...S.tasks.values()].sort((a, b) => b.createdAt - a.createdAt);
+  const activeCount = tasks.filter((t) => ["running", "starting", "waiting_input", "awaiting_confirmation"].includes(t.status)).length;
+  panelStatusEl = h("div", { class: "panel-status" });
+  panelBodyEl = h("div", { class: "panel-body" });
+  const tab = (id, label, count) => h("button", { class: `tab ${S.panelTab === id ? "active" : ""}`, onclick: () => ((S.panelTab = id), (S.panelSession = null), renderPanel()) }, label, count ? h("span", { class: "count" }, count) : null);
+  fill(panel, 
+    h("div", { class: "panel-head" }, icon("terminal"), h("span", { class: "name" }, "opencode"), h("span", { class: "spacer" }), h("button", { class: "icon-btn", "aria-label": "Close panel", onclick: () => togglePanel(false) }, icon("x"))),
+    panelStatusEl,
+    h("div", { class: "tabs" }, tab("tasks", "tasks", activeCount), tab("sessions", "sessions"), tab("new", "+ new task")),
+    panelBodyEl,
+  );
+  renderPanelStatus();
+  if (S.panelTab === "tasks") {
+    fill(panelBodyEl, ...(tasks.length ? tasks.slice(0, 60).map((t) => renderTaskCard(t, { compact: true, inPanel: true })) : [h("div", { class: "empty-note" }, "No tasks yet. Ask OpenChat to send work to OpenCode, or use “+ new task”.")]));
+  } else if (S.panelTab === "sessions") renderSessions();
+  else renderNewTask();
+}
+
+function renderPanelStatus() {
+  if (!panelStatusEl) return;
+  const oc = S.oc;
+  fill(panelStatusEl, 
+    h("div", { class: "row" }, h("span", { class: `dot ${oc.connected ? "ok" : "bad"}` }), h("b", {}, oc.connected ? `connected${oc.version ? ` · v${oc.version}` : ""}` : "not connected"), h("span", { style: { flex: 1 } }), h("button", { class: "icon-btn", title: "Refresh", "aria-label": "Refresh", onclick: () => (refreshOcStatus(), loadModels(true), renderPanel()) }, icon("refresh"))),
+    h("div", { class: "mono" }, `${oc.baseUrl || S.settings.agents.opencode.baseUrl}${oc.connected ? ` · live events ${oc.events ? "on" : "off (polling)"}` : ""}`),
+    !oc.connected ? h("div", { class: "mono", style: { whiteSpace: "normal" } }, oc.error || "Start OpenCode's server: opencode serve --port 4096") : null,
+    !oc.connected
+      ? h(
+          "div",
+          { class: "t-actions" },
+          h(
+            "button",
+            {
+              class: "btn sm primary",
+              onclick: async (e) => {
+                e.target.disabled = true;
+                try {
+                  await post("/api/opencode/start");
+                  toast("OpenCode server started", "ok");
+                } catch (err) {
+                  toast(err.message, "err", 7000);
+                }
+                e.target.disabled = false;
+                refreshOcStatus();
+                loadModels(true);
+              },
+            },
+            "Start OpenCode server",
+          ),
+          h("button", { class: "btn sm", onclick: () => showSettings("agents") }, "Connection settings"),
+        )
+      : null,
+  );
+}
+
+async function renderSessions() {
+  if (S.panelSession) return renderSessionView();
+  const dirSel = h("select", { class: "select", "aria-label": "Project" });
+  fill(panelBodyEl, h("div", { class: "field", style: { marginBottom: "10px" } }, h("label", {}, "Project"), dirSel), h("div", { class: "empty-note" }, "Loading…"));
+  let projects = [];
+  try {
+    projects = (await get("/api/opencode/projects")) || [];
+  } catch {}
+  const chatDir = S.settings.agents.opencode.chatDirectory;
+  const dirs = [...new Set([S.panelDir, S.settings.agents.opencode.directory, ...projects.map((p) => p.worktree)].filter((d) => d && d !== chatDir && d !== "/"))];
+  if (S.panelDir === null) S.panelDir = S.settings.agents.opencode.directory || "";
+  fill(dirSel, h("option", { value: "" }, "OpenCode's current folder"), ...dirs.map((d) => h("option", { value: d, selected: d === S.panelDir }, d)));
+  dirSel.onchange = () => {
+    S.panelDir = dirSel.value;
+    renderSessions();
+  };
+  try {
+    const r = await get(`/api/opencode/sessions${S.panelDir ? `?directory=${encodeURIComponent(S.panelDir)}` : ""}`);
+    const items = r.items.map((s) =>
+      h(
+        "div",
+        { class: "session-item", onclick: () => ((S.panelSession = s), renderSessionView()) },
+        h("div", { class: "s-title" }, h("span", {}, s.title || s.id), h("span", { class: `dot ${s.status === "busy" ? "busy" : ""}` })),
+        h("div", { class: "s-meta" }, `${timeAgo(s.time?.updated || 0)}${s.summary ? ` · +${s.summary.additions}/-${s.summary.deletions} in ${s.summary.files} files` : ""}`),
+      ),
+    );
+    panelBodyEl.lastChild.replaceWith(h("div", {}, items.length ? items : h("div", { class: "empty-note" }, "No sessions in this project.")));
+  } catch (e) {
+    panelBodyEl.lastChild.replaceWith(h("div", { class: "empty-note" }, e.message));
+  }
+}
+
+async function renderSessionView() {
+  const s = S.panelSession;
+  const log = h("div", { class: "log" }, "Loading…");
+  const inp = h("textarea", { class: "textarea", rows: 3, placeholder: "Send a message into this OpenCode session…", style: { minHeight: "70px" } });
+  const dir = s.directory || S.panelDir || "";
+  const q = dir ? `?directory=${encodeURIComponent(dir)}` : "";
+  const load = async () => {
+    try {
+      const r = await get(`/api/opencode/sessions/${s.id}/messages${q}`);
+      log.textContent = r.text || "(empty session)";
+      log.scrollTop = log.scrollHeight;
+    } catch (e) {
+      log.textContent = e.message;
+    }
+  };
+  const diffEl = h("div", { class: "t-files" });
+  fill(panelBodyEl, 
+    h(
+      "div",
+      { class: "session-view" },
+      h("div", { class: "t-actions" }, h("button", { class: "btn sm ghost", onclick: () => ((S.panelSession = null), renderSessions()) }, "← sessions"), h("span", { style: { flex: 1 } }), h("button", { class: "btn sm", onclick: load }, icon("refresh"))),
+      h("div", { class: "s-title", style: { fontWeight: 600, marginTop: "8px" } }, s.title),
+      h("div", { class: "s-meta mono", style: { fontSize: "11px", color: "var(--muted)" } }, `${s.id} · ${dir}`),
+      log,
+      inp,
+      h(
+        "div",
+        { class: "t-actions", style: { marginTop: "6px" } },
+        h(
+          "button",
+          {
+            class: "btn sm primary",
+            onclick: async () => {
+              if (!inp.value.trim()) return;
+              try {
+                await post(`/api/opencode/sessions/${s.id}/prompt`, { text: inp.value.trim(), directory: dir });
+                inp.value = "";
+                toast("Sent to OpenCode", "ok");
+                setTimeout(load, 1500);
+              } catch (e) {
+                toast(e.message, "err");
+              }
+            },
+          },
+          "Send",
+        ),
+        h("button", { class: "btn sm danger", onclick: () => post(`/api/opencode/sessions/${s.id}/abort`, { directory: dir }).then(() => toast("Abort sent")).catch((e) => toast(e.message, "err")) }, "Abort"),
+        h(
+          "button",
+          {
+            class: "btn sm",
+            onclick: async () => {
+              try {
+                const r = await get(`/api/opencode/sessions/${s.id}/diff${q}`);
+                fill(diffEl, ...(r.items?.length ? r.items.map((f) => h("div", {}, `${f.file} `, h("span", { class: "add" }, `+${f.additions}`), " ", h("span", { class: "del" }, `-${f.deletions}`))) : [h("div", {}, "No file changes.")]));
+              } catch (e) {
+                toast(e.message, "err");
+              }
+            },
+          },
+          "Diff",
+        ),
+        h(
+          "button",
+          {
+            class: "btn sm",
+            onclick: () => {
+              composerInput.value = `Look at OpenCode session ${s.id} ("${s.title}") and summarize what was done.`;
+              autosize();
+              updateSendButton();
+              composerInput.focus();
+            },
+          },
+          "Ask OpenChat about it",
+        ),
+      ),
+      h("div", { class: "task-card", style: { padding: "8px 10px" } }, diffEl),
+    ),
+  );
+  load();
+}
+
+function renderNewTask() {
+  const ta = h("textarea", { class: "textarea", placeholder: "What should OpenCode do? This is sent as-is.", style: { minHeight: "140px" } });
+  const dir = h("input", { class: "input", value: S.settings.agents.opencode.directory || "", placeholder: "Project folder (empty = OpenCode's current folder)" });
+  fill(panelBodyEl, 
+    h(
+      "div",
+      { style: { display: "grid", gap: "10px" } },
+      h("div", { class: "t-meta mono", style: { fontSize: "12px", color: "var(--muted)" } }, "Send a task straight to OpenCode. To have OpenChat write a detailed prompt for you, use the “→ opencode” toggle in the composer instead."),
+      ta,
+      h("div", { class: "field" }, h("label", {}, "Project folder"), dir),
+      h(
+        "button",
+        {
+          class: "btn primary",
+          onclick: async () => {
+            if (!ta.value.trim()) return;
+            try {
+              const t = await post("/api/tasks", { prompt: ta.value.trim(), directory: dir.value.trim(), confirm: false });
+              S.tasks.set(t.id, t);
+              S.panelTab = "tasks";
+              renderPanel();
+            } catch (e) {
+              toast(e.message, "err");
+            }
+          },
+        },
+        icon("play"),
+        "Send to OpenCode",
+      ),
+    ),
+  );
+}
+
+// ---------------------------------------------------------------- server events
+const prevStatus = new Map();
+function onServerEvent({ type, data }) {
+  switch (type) {
+    case "conversation.updated":
+      upsertConv(data);
+      if (data.id === S.currentId && !S.sending && ![...S.live.values()].some((l) => l.convId === data.id)) refreshCurrent();
+      break;
+    case "conversation.deleted":
+      loadConversations();
+      if (data.all || data.id === S.currentId) newChat();
+      break;
+    case "chat.stream":
+      if (data.type === "start" || S.live.has(data.messageId)) {
+        if (data.type === "start" && data.conversationId === S.currentId) refreshCurrent().then(() => handleStream(data.conversationId, data.messageId, data));
+        else if (data.type !== "start") handleStream(data.conversationId, data.messageId, data);
+      }
+      break;
+    case "task.updated":
+    case "task.reported": {
+      const before = prevStatus.get(data.id) ?? S.tasks.get(data.id)?.status;
+      S.tasks.set(data.id, data);
+      prevStatus.set(data.id, data.status);
+      updateTaskCards(data);
+      if (before && before !== data.status) onTaskTransition(data, before);
+      renderSideFooter();
+      renderTopbar();
+      if (S.panelOpen && S.panelTab === "tasks" && !document.querySelector(`.panel [data-task-id="${data.id}"]`)) renderPanel();
+      break;
+    }
+    case "question.asked":
+      S.questions.push(data);
+      renderQuestions();
+      notify("OpenCode has a question", data.question);
+      break;
+    case "question.answered":
+      S.questions = S.questions.filter((q) => q.id !== data.id);
+      renderQuestions();
+      break;
+    case "settings.updated":
+      S.settings = data;
+      applyAppearance(S.settings.appearance);
+      renderComposerBar();
+      renderSideFooter();
+      loadModels();
+      break;
+    case "opencode.stream":
+    case "opencode.event":
+      if (type === "opencode.stream") refreshOcStatus();
+      if (S.panelOpen && S.panelTab === "sessions" && !S.panelSession && data.type?.startsWith?.("session.")) renderSessions();
+      break;
+  }
+}
+
+async function refreshCurrent() {
+  if (!S.currentId) return;
+  try {
+    const conv = await get(`/api/conversations/${S.currentId}`);
+    const stick = nearBottom();
+    S.current = conv;
+    renderThread();
+    if (stick) scrollToBottom(true);
+  } catch {}
+}
+
+function onTaskTransition(t, before) {
+  const d = S.settings.delegation;
+  if (t.status === "waiting_input") notify("OpenCode needs your input", t.title);
+  if (["completed", "failed"].includes(t.status) && d.notifyOnComplete) {
+    toast(`OpenCode ${t.status === "completed" ? "finished" : "failed"}: ${t.title}`, t.status === "completed" ? "ok" : "err", 5000);
+    notify(`OpenCode ${t.status === "completed" ? "finished" : "failed"}`, t.title);
+  }
+}
+
+function notify(title, body) {
+  const g = S.settings.general;
+  if (g.sound) beep();
+  if (g.notifications && document.hidden && "Notification" in window && Notification.permission === "granted") {
+    try {
+      new Notification(title, { body, icon: "/favicon.svg" });
+    } catch {}
+  }
+}
+
+let audioCtx;
+function beep() {
+  try {
+    audioCtx ||= new AudioContext();
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.frequency.value = 880;
+    g.gain.setValueAtTime(0.08, audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + 0.25);
+    o.connect(g).connect(audioCtx.destination);
+    o.start();
+    o.stop(audioCtx.currentTime + 0.25);
+  } catch {}
+}
+
+// ---------------------------------------------------------------- settings glue
+async function saveSettings(p) {
+  S.settings = await patch("/api/settings", p);
+  applyAppearance(S.settings.appearance);
+  return S.settings;
+}
+
+function showSettings(section) {
+  openSettings(section, {
+    getState: () => S,
+    saveSettings,
+    reloadModels: () => loadModels(true),
+    reloadConversations: loadConversations,
+    refreshOcStatus,
+    onChange: () => {
+      renderComposerBar();
+      renderSideFooter();
+      renderTopbar();
+      renderThread();
+    },
+    download,
+  });
+}
+
+function download(name, content, type = "application/json") {
+  const url = URL.createObjectURL(new Blob([content], { type }));
+  const a = h("a", { href: url, download: name });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// ---------------------------------------------------------------- keyboard & misc
+function isMac() {
+  return /Mac|iPhone|iPad/.test(navigator.platform);
+}
+
+document.addEventListener("keydown", (e) => {
+  const mod = e.metaKey || e.ctrlKey;
+  const k = e.key.toLowerCase();
+  if (mod && e.shiftKey && k === "o") {
+    e.preventDefault();
+    newChat();
+  } else if (mod && k === "k") {
+    e.preventDefault();
+    if (S.sidebarCollapsed) toggleSidebar();
+    searchInput.focus();
+  } else if (mod && e.key === ",") {
+    e.preventDefault();
+    showSettings();
+  } else if (mod && e.key === ".") {
+    e.preventDefault();
+    togglePanel();
+  } else if (mod && e.shiftKey && k === "s") {
+    e.preventDefault();
+    toggleSidebar();
+  } else if (mod && e.shiftKey && k === "c") {
+    const last = [...(S.current?.messages || [])].reverse().find((m) => m.role === "assistant");
+    if (last) {
+      e.preventDefault();
+      copyText(visibleText(last.content));
+    }
+  } else if (mod && e.shiftKey && k === "d") {
+    e.preventDefault();
+    S.delegate = !S.delegate;
+    renderComposerBar();
+    composerInput.focus();
+  } else if (e.key === "Escape" && S.sending && !document.querySelector(".modal-backdrop")) {
+    stopGenerating();
+  } else if (e.shiftKey && e.key === "Escape") {
+    composerInput.focus();
+  }
+});
+
+messagesEl.addEventListener("click", (e) => {
+  const btn = e.target.closest(".copy-code");
+  if (btn) copyText(btn.closest(".codeblock").querySelector("code").textContent);
+});
+
+init().catch((e) => {
+  fill(document.body, h("div", { style: { padding: "40px", fontFamily: "var(--font-mono)" } }, `OpenChat failed to start: ${e.message}`));
+});

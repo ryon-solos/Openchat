@@ -1,0 +1,151 @@
+// Builds the chat system prompt from settings, memory and live OpenCode state,
+// and parses the action blocks the model uses to act on OpenCode and memory.
+//
+// Why action blocks instead of native tool calling: chat can run through
+// OpenCode (which owns the provider credentials) or through any API key. A
+// fenced-JSON protocol works identically on every one of those paths, and the
+// user sees exactly what will be sent before it goes anywhere.
+import { STYLE_PRESETS } from "./settings.js";
+
+export const ACTION_FENCE = "openchat-action";
+
+const TRAIT_TEXT = {
+  warmth: { more: "Be noticeably warm and personable.", less: "Keep a neutral, matter-of-fact tone." },
+  enthusiasm: { more: "Show energy and enthusiasm.", less: "Keep enthusiasm low-key; no hype." },
+  headersAndLists: { more: "Use headers and bullet lists generously for structure.", less: "Prefer flowing prose; avoid headers and bullet lists unless essential." },
+  emoji: { more: "Feel free to use emoji.", less: "Do not use emoji." },
+};
+
+const LENGTH_TEXT = {
+  short: "Keep answers short: a few sentences unless the user asks for more.",
+  medium: "Aim for medium-length answers: thorough but not exhaustive.",
+  long: "Give comprehensive, detailed answers.",
+};
+
+export function buildSystemPrompt({ settings, memories = [], recentChats = [], opencode, tasks = [], temporary = false, personalize = true, now = new Date() }) {
+  const s = settings;
+  const lines = [];
+  lines.push(
+    "You are OpenChat, a general-purpose AI assistant that lives next to the user's coding agent, OpenCode.",
+    "You handle conversation, thinking, planning and writing. OpenCode handles work on the user's machine: reading and editing code, running commands, building and testing.",
+    `Current date and time: ${now.toISOString()} (${Intl.DateTimeFormat().resolvedOptions().timeZone}).`,
+  );
+
+  const p = s.personalization;
+  if (personalize && p.enabled) {
+    const prof = s.profile;
+    const about = [];
+    if (prof.nickname) about.push(`Call the user "${prof.nickname}".`);
+    if (prof.occupation) about.push(`Their occupation: ${prof.occupation}.`);
+    if (prof.about) about.push(`About them, in their words: ${prof.about}`);
+    if (about.length) lines.push("", "## About the user", ...about);
+
+    const style = [];
+    if (STYLE_PRESETS[p.style]) style.push(STYLE_PRESETS[p.style]);
+    for (const [k, map] of Object.entries(TRAIT_TEXT)) if (map[p[k]]) style.push(map[p[k]]);
+    if (LENGTH_TEXT[p.responseLength]) style.push(LENGTH_TEXT[p.responseLength]);
+    if (p.language) style.push(`Always reply in ${p.language}.`);
+    if (style.filter(Boolean).length) lines.push("", "## Response style", ...style.filter(Boolean));
+
+    if (p.customInstructions.trim()) lines.push("", "## Custom instructions from the user", p.customInstructions.trim());
+  }
+
+  if (personalize && s.memory.enabled && memories.length) {
+    lines.push("", "## Saved memories (things the user asked you to remember, or durable facts you saved)");
+    for (const m of memories.slice(0, 200)) lines.push(`- [${m.id}] ${m.text}`);
+  }
+
+  if (personalize && s.memory.referenceChatHistory && recentChats.length) {
+    lines.push("", "## Recent conversations (titles only; for continuity)");
+    for (const c of recentChats) lines.push(`- ${c.title} (${new Date(c.updatedAt).toISOString().slice(0, 10)})`);
+  }
+
+  if (s.model.systemPromptExtra?.trim()) lines.push("", "## Additional operator instructions", s.model.systemPromptExtra.trim());
+
+  // ---- OpenCode state ----
+  lines.push("", "## OpenCode connection");
+  if (opencode?.connected) {
+    lines.push(`OpenCode is connected (server ${opencode.baseUrl}${opencode.version ? `, version ${opencode.version}` : ""}).`);
+    lines.push(`Default project folder for coding tasks: ${opencode.directory || "(the folder OpenCode was started in)"}.`);
+  } else {
+    lines.push("OpenCode is NOT reachable right now. You can still prepare a delegation; OpenChat will queue it and tell the user how to connect.");
+  }
+  if (tasks.length) {
+    lines.push("Recent OpenCode tasks from this app:");
+    for (const t of tasks.slice(0, 8)) {
+      const res = t.result?.text ? ` Result: ${truncate(t.result.text.replace(/\s+/g, " "), 240)}` : "";
+      lines.push(`- task ${t.id} [${t.status}] "${t.title}"${t.sessionId ? ` (OpenCode session ${t.sessionId})` : ""}.${res}`);
+    }
+  }
+
+  // ---- action protocol ----
+  lines.push(
+    "",
+    "## Actions",
+    `You can trigger actions by writing a fenced code block whose language is \`${ACTION_FENCE}\` containing one JSON object. Write normal text before it explaining what you are doing. The block is hidden from the user and replaced by a card. Available actions:`,
+    "",
+    `1. Delegate work to OpenCode — when the user asks for anything that needs their files, code, terminal, builds, tests, git, or explicitly asks you to send something to OpenCode:`,
+    "```" + ACTION_FENCE,
+    `{"type":"delegate_to_opencode","title":"Short task title","prompt":"Detailed, self-contained instructions","directory":"optional absolute project path","task_id":"optional: existing task id to send a follow-up into the same OpenCode session"}`,
+    "```",
+    "OpenCode cannot see this chat, so the prompt must stand alone: the goal, all relevant context and decisions from the conversation, exact file paths or names if known, constraints (what not to touch), and acceptance criteria (how to verify it worked). Write it the way a senior engineer briefs a capable colleague. Do not invent file paths you do not know; tell OpenCode to locate them instead.",
+    "",
+    "2. Fetch data from OpenCode, when you need facts you do not have. The result is given back to you automatically, and you then continue your answer:",
+    "```" + ACTION_FENCE,
+    `{"type":"fetch_opencode","resource":"sessions | session | diff | file | find_files | find_text | status | projects","session_id":"for session/diff","path":"for file","query":"for find_files / find_text","directory":"optional"}`,
+    "```",
+  );
+  if (!temporary && s.memory.enabled && s.memory.autoSave) {
+    lines.push(
+      "",
+      "3. Save a memory, when the user asks you to remember something, or shares a durable preference or fact about themselves that will matter in future chats (not one-off details):",
+      "```" + ACTION_FENCE,
+      `{"type":"save_memory","text":"User prefers TypeScript over JavaScript."}`,
+      "```",
+      "4. Forget a memory the user asks you to forget:",
+      "```" + ACTION_FENCE,
+      `{"type":"forget_memory","id":"mem_..."}`,
+      "```",
+    );
+  }
+  lines.push("", "Use actions only when they are needed. Never claim that OpenCode did something unless a task result says so.");
+  if (temporary) lines.push("", "This is a temporary chat: it will not be saved, and memories must not be written.");
+  return lines.join("\n");
+}
+
+const FENCE_RE = new RegExp("```" + ACTION_FENCE + "[^\\n]*\\n([\\s\\S]*?)```", "g");
+
+// Returns { text: content without action blocks, actions: [...], errors: [...] }.
+export function extractActions(content) {
+  const actions = [];
+  const errors = [];
+  const text = content
+    .replace(FENCE_RE, (_, json) => {
+      try {
+        const obj = JSON.parse(json.trim());
+        if (obj && typeof obj.type === "string") actions.push(obj);
+        else errors.push("action block without a type");
+      } catch (e) {
+        errors.push(`unparseable action block: ${e.message}`);
+      }
+      return "";
+    })
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return { text, actions, errors };
+}
+
+export function truncate(s, n) {
+  if (!s) return "";
+  return s.length > n ? s.slice(0, n - 1) + "…" : s;
+}
+
+// Plain-text transcript, used when a fresh OpenCode session must be primed with history.
+export function transcript(messages) {
+  return messages
+    .map((m) => {
+      const who = m.role === "assistant" ? "Assistant" : m.role === "agent" ? "OpenCode (task result)" : "User";
+      return `${who}: ${m.content}`;
+    })
+    .join("\n\n");
+}
