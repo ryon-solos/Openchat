@@ -7,9 +7,17 @@ requests, and get the result back in the chat. OpenCode can reach back too: thro
 OpenChat's MCP server it can read your chats, post updates, report results and ask you
 questions.
 
-**Install:** give your coding agent this repository's link and ask it to install OpenChat.
-The steps it follows are in [AGENTS.md](AGENTS.md). There is no installer and no
-`npm install`: OpenChat has zero dependencies and needs only Node.js 20+.
+Made for people who find coding agents intimidating: in **simple mode** (the default)
+OpenChat answers like a friendly chatbot, calls OpenCode "your coding helper", and only
+shows technical details when you ask to see them. Or press **Talk** and just speak.
+
+**Install:** give your coding agent (OpenCode) this repository's link and say "install
+this". It follows [SETUP.md](SETUP.md), which ends with OpenChat running, connected to
+OpenCode, starting at login, and in your app menu, with no questions for you. There is no
+`npm install`: OpenChat has zero dependencies and needs only Node.js 22+ and git.
+
+**Update:** automatic, or tell your agent "update OpenChat". It pulls the new version
+and restarts; nothing is downloaded again.
 
 ```
             ┌──────────────────────── your machine ───────────────────────┐
@@ -26,6 +34,23 @@ The steps it follows are in [AGENTS.md](AGENTS.md). There is no installer and no
 ```
 
 ## What it does
+
+### Live voice (Gemini)
+Press **Talk** and have a real-time spoken conversation. Interrupt it mid-sentence and it
+stops and listens. It can *do things* while you talk: ask your coding helper to build or
+fix something (and tell you out loud when it's done), answer the helper's permission
+questions by voice ("yes, go ahead"), save memories, look things up, and show cards in the
+chat when you ask. An animated visualiser reacts to your voice and to OpenChat's.
+
+- Uses Google's Gemini Live API with your own free key (Settings → Live voice). The key
+  stays on your computer: the browser talks to OpenChat, and OpenChat talks to Gemini.
+- Picks the best live-capable model automatically (native-audio models preferred).
+- Every call is saved as a chat with a transcript, and feeds the shared memory.
+
+### Memory that follows you across chats
+Saved memories go into every chat and every voice call. OpenChat also writes a short note
+about each conversation, so in a new chat it knows what you discussed elsewhere. Memories
+saved during a voice call show up in text chats right away, and the other way round.
 
 ### Use OpenCode's models directly
 OpenCode already holds your provider credentials (Anthropic, OpenAI, OpenRouter, Copilot,
@@ -68,11 +93,17 @@ any OpenAI-compatible endpoint.
 | `openchat_ask_user` / `openchat_get_answer` | Ask the user a question and wait for the answer |
 | `openchat_get_user_context` | Name, occupation, custom instructions, style, memories |
 | `openchat_save_memory` / `openchat_search_memory` | Read and write memories |
+| `openchat_update` | Update OpenChat from GitHub and restart it |
 | `openchat_status` / `openchat_open_url` | Health and the UI's address |
 
 Every permission is a switch in **Settings → MCP & integrations**, enforced server-side.
 
 ### Settings
+In simple mode only the everyday sections show; "Show advanced settings" reveals the rest.
+
+- **Simple mode** (General): plain-language replies, no technical details unless asked
+- **Live voice:** Gemini key, voice, captions; advanced: model and spoken language
+- **Updates:** automatic updates, check now, update now, what's new
 - **General:** send with Enter, auto-scroll, desktop notifications, sound, read-aloud voice and rate, dictation language
 - **Appearance:** 37 OpenCode themes (default OC-2), dark/light/system, font size, density, chat width, code wrap, timestamps, reasoning, token usage and cost
 - **Personalization:** what to call you, occupation, about you, custom instructions, base style (default, concise, candid, friendly, professional, nerdy, Socratic), warmth, enthusiasm, headers and lists, emoji, response length, response language
@@ -91,6 +122,8 @@ read aloud, slash commands, and a mobile layout.
 ## Running it yourself
 
 ```bash
+node bin/openchat.js setup           # wire everything up (what SETUP.md runs)
+node bin/openchat.js update          # pull the latest version and restart
 node bin/openchat.js start --open    # web UI on http://127.0.0.1:4317
 node bin/openchat.js doctor          # check Node, OpenChat and OpenCode; print the MCP config
 node bin/openchat.js config          # print the opencode.json snippet
@@ -98,7 +131,8 @@ opencode serve --port 4096           # OpenCode's server, which OpenChat connect
 ```
 
 Environment variables: `OPENCHAT_PORT` (default 4317), `OPENCHAT_HOME` (default
-`~/.openchat`), `OPENCHAT_AUTOSTART=0` (stops the MCP server starting the app).
+`~/.openchat`), `OPENCHAT_AUTOSTART=0` (stops the MCP server starting the app),
+`OPENCHAT_NO_AUTO_UPDATE=1` (disables background update checks).
 
 ## Security model
 
@@ -121,10 +155,11 @@ npm test
 
 The suite runs OpenChat against a fake OpenCode server (`test/mocks.js`) whose endpoints
 and event shapes follow the generated types of `@opencode-ai/sdk` 1.19.6, a fake
-OpenAI-compatible API, and the real MCP server over stdio.
+OpenAI-compatible API, a fake Gemini Live endpoint whose messages follow `@google/genai`
+3.6.1, real temporary git repositories for the updater, and the real MCP server over stdio.
 
-**Known limits:** OpenChat has been tested against that fake, not yet against a live
-OpenCode build. OpenCode's server API changes quickly; if something breaks, the adapter
+**Known limits:** OpenChat has been tested against those fakes, not yet against a live
+OpenCode build or the real Gemini service. OpenCode's server API changes quickly; if something breaks, the adapter
 is `src/server/agents/opencode.js`. Read-aloud and dictation depend on your browser's
 speech support.
 

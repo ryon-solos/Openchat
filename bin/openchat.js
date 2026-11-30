@@ -4,13 +4,17 @@
 //   openchat mcp                run the stdio MCP server (OpenCode launches this)
 //   openchat doctor             check Node, the app, OpenCode, and print the MCP config
 //   openchat config             print the opencode.json snippet that registers the MCP server
+//   openchat setup [--undo] [--no-login-item] [--no-start] [--dry-run] [--json]
+//                  [--opencode-bin=/path/to/opencode] [--gemini-key=KEY]
+//                               complete setup in one go (see SETUP.md)
+//   openchat update [--check]   update OpenChat from GitHub and restart it
 import { spawn } from "node:child_process";
 
 const [, , cmd = "start", ...rest] = process.argv;
 
 const major = Number(process.versions.node.split(".")[0]);
-if (major < 20) {
-  console.error(`OpenChat needs Node.js 20 or newer (found ${process.versions.node}).`);
+if (major < 22) {
+  console.error(`OpenChat needs Node.js 22 or newer (found ${process.versions.node}).`);
   process.exit(1);
 }
 
@@ -27,7 +31,16 @@ async function start() {
   const url = appUrl();
   const app = await createApp();
   try {
-    await app.listen();
+    // After an update the old process may still hold the port for a moment.
+    for (let i = 0; ; i++) {
+      try {
+        await app.listen();
+        break;
+      } catch (err) {
+        if (err.code !== "EADDRINUSE" || !rest.includes("--wait-port") || i > 60) throw err;
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    }
   } catch (err) {
     if (err.code === "EADDRINUSE") {
       try {
@@ -101,10 +114,58 @@ switch (cmd) {
     console.log(JSON.stringify(mcpConfigSnippet(), null, 2));
     break;
   }
+  case "setup": {
+    const { runSetup } = await import("../src/setup.js");
+    const json = rest.includes("--json");
+    const flag = (name) => rest.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3) || null;
+    const r = await runSetup({
+      opencodeBin: flag("opencode-bin"),
+      geminiKey: flag("gemini-key"),
+      undo: rest.includes("--undo"),
+      dryRun: rest.includes("--dry-run"),
+      loginItem: !rest.includes("--no-login-item"),
+      start: !rest.includes("--no-start"),
+      log: json ? () => {} : console.log,
+    });
+    if (json) console.log(JSON.stringify(r, null, 2));
+    else if (r.ok && !rest.includes("--undo")) console.log(`\nOpenChat is ready: ${r.url}`);
+    process.exit(r.ok ? 0 : 1);
+  }
+  case "update": {
+    const { appUrl, dataDir } = await import("../src/server/paths.js");
+    const { updateStatus, applyUpdate } = await import("../src/server/updater.js");
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    if (rest.includes("--check")) {
+      const st = await updateStatus();
+      console.log(st.supported ? (st.behind ? `Update available: ${st.behind} new change(s).\n- ${st.changes.join("\n- ")}` : "OpenChat is up to date.") : st.reason);
+      break;
+    }
+    let running = false;
+    try {
+      running = (await fetch(`${appUrl()}/api/health`, { signal: AbortSignal.timeout(1500) })).ok;
+    } catch {}
+    try {
+      let r;
+      if (running) {
+        const token = fs.readFileSync(path.join(dataDir(), "token"), "utf8").trim();
+        const res = await fetch(`${appUrl()}/api/update/apply`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: "{}" });
+        r = await res.json();
+        if (!res.ok) throw new Error(r.error);
+      } else r = await applyUpdate();
+      if (!r.updated) console.log("OpenChat is already up to date.");
+      else console.log(`Updated OpenChat (${r.from} → ${r.to})${r.restarting ? " and restarted it" : ""}.\n- ${(r.changes || []).join("\n- ")}`);
+      if (r.updated) console.log("If OpenCode is open, restart it so it loads the updated OpenChat tools.");
+    } catch (err) {
+      console.error(`Update failed: ${err.message}`);
+      process.exit(1);
+    }
+    break;
+  }
   case "help":
   case "--help":
   case "-h":
-    console.log("Usage: openchat [start [--open] | mcp | doctor | config]");
+    console.log("Usage: openchat [start [--open] | setup [--undo] | update [--check] | doctor | config | mcp]");
     break;
   default:
     console.error(`Unknown command "${cmd}". Try: openchat help`);

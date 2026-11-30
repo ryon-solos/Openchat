@@ -3,19 +3,26 @@ import { get, post, patch, del } from "./api.js";
 import { h, fill, icon, toast, confirmDialog, copyText, debounce } from "./ui.js";
 import { THEMES, applyAppearance } from "./theme.js";
 
-const SECTIONS = [
-  ["general", "General", "sliders"],
-  ["appearance", "Appearance", "palette"],
-  ["personalization", "Personalization", "user"],
-  ["memory", "Memory", "brain"],
-  ["models", "Models & API keys", "cpu"],
-  ["agents", "Coding agents", "terminal"],
-  ["delegation", "Delegation", "share"],
-  ["mcp", "MCP & integrations", "plug"],
-  ["data", "Data controls", "database"],
-  ["shortcuts", "Keyboard shortcuts", "keyboard"],
-  ["about", "About", "info"],
+// [id, label, simple-mode label, icon, advanced-only]
+const ALL_SECTIONS = [
+  ["general", "General", "General", "sliders"],
+  ["appearance", "Appearance", "Look & feel", "palette"],
+  ["personalization", "Personalization", "About you", "user"],
+  ["memory", "Memory", "Memory", "brain"],
+  ["live", "Live voice", "Live voice", "waves"],
+  ["agents", "Coding agents", "Coding helper", "terminal"],
+  ["models", "Models & API keys", "AI models & keys", "cpu", true],
+  ["delegation", "Delegation", "Delegation", "share", true],
+  ["mcp", "MCP & integrations", "MCP & integrations", "plug", true],
+  ["updates", "Updates", "Updates", "download"],
+  ["data", "Data controls", "Your data", "database"],
+  ["shortcuts", "Keyboard shortcuts", "Keyboard shortcuts", "keyboard", true],
+  ["about", "About", "About", "info"],
 ];
+const isSimple = () => S().general.simpleMode !== false;
+const showAdv = () => !isSimple() || S().general.showAdvanced;
+const visibleSections = () => ALL_SECTIONS.filter((x) => !x[4] || showAdv()).map(([id, full, simpleLabel, ic]) => [id, isSimple() ? simpleLabel : full, ic]);
+let SECTIONS = ALL_SECTIONS.map(([id, l, , ic]) => [id, l, ic]);
 
 let ctx = null;
 let current = "general";
@@ -58,9 +65,19 @@ export function openSettings(section, context) {
 }
 
 function renderNav() {
-  fill(navEl, 
+  SECTIONS = visibleSections();
+  if (!SECTIONS.some(([id]) => id === current)) current = "general";
+  const advInput = h("input", { type: "checkbox", checked: !!S().general.showAdvanced, "aria-label": "Show advanced settings" });
+  advInput.addEventListener("change", async () => {
+    await save({ general: { showAdvanced: advInput.checked } });
+    renderNav();
+    renderSection();
+  });
+  fill(
+    navEl,
     h("h2", {}, "settings"),
     ...SECTIONS.map(([id, label, ic]) => h("button", { class: current === id ? "active" : "", onclick: () => ((current = id), renderNav(), renderSection()) }, icon(ic), label)),
+    isSimple() ? h("label", { class: "adv-toggle" }, h("span", { class: "switch" }, advInput, h("span")), "Show advanced settings") : null,
   );
 }
 
@@ -164,10 +181,10 @@ function snippet(textValue) {
 
 // ---------- sections ----------
 function renderSection() {
-  const [, label] = SECTIONS.find(([id]) => id === current);
+  const [, label] = SECTIONS.find(([id]) => id === current) || ["", "Settings"];
   headTitle.textContent = label;
   fill(bodyEl);
-  const fn = { general, appearance, personalization, memory, models, agents, delegation, mcp, data, shortcuts, about }[current];
+  const fn = { general, appearance, personalization, memory, live, models, agents, delegation, mcp, updates, data, shortcuts, about }[current];
   const out = fn();
   if (out instanceof Promise) out.then((nodes) => fill(bodyEl, ...[].concat(nodes)));
   else fill(bodyEl, ...[].concat(out));
@@ -177,6 +194,15 @@ function renderSection() {
 function general() {
   const voices = "speechSynthesis" in window ? speechSynthesis.getVoices() : [];
   const nodes = [
+    section(
+      null,
+      null,
+      toggle("general.simpleMode", "Simple mode", "Plain, friendly answers and no technical details unless you ask. Turn off if you're a developer.", () => {
+        ctx.onChange();
+        renderNav();
+        renderSection();
+      }),
+    ),
     section(
       "Chat",
       null,
@@ -339,8 +365,8 @@ async function memory() {
       "Memories are short facts about you that OpenChat includes in every chat. Turning a switch off stops OpenChat using memories; it does not delete them.",
       toggle("memory.enabled", "Reference saved memories", "Include your saved memories in chats."),
       toggle("memory.autoSave", "Let OpenChat save memories", "The assistant can save a memory when you share a lasting preference or ask it to remember something."),
-      toggle("memory.referenceChatHistory", "Reference chat history", "Give the assistant the titles of your recent chats for continuity."),
-      row("Recent chats to reference", null, depth),
+      toggle("memory.referenceChatHistory", "Remember across chats", "OpenChat keeps a short note about each chat (and voice call), so it knows what you talked about elsewhere."),
+      showAdv() ? row("Recent chats to reference", null, depth) : null,
     ),
     section(
       "Saved memories",
@@ -502,7 +528,49 @@ async function models() {
   ];
 }
 
+// Beginner view of the coding-helper connection: is it working, and one button to fix it.
+async function agentsSimple() {
+  const statusEl = h("div", { class: "row-flex" }, h("span", { class: "dot" }), h("b", {}, "Checking…"));
+  const startBtn = h(
+    "button",
+    {
+      class: "btn primary",
+      onclick: async (e) => {
+        e.target.disabled = true;
+        try {
+          await post("/api/opencode/start");
+          toast("Your coding helper is running", "ok");
+        } catch (err) {
+          toast(err.message, "err", 8000);
+        }
+        e.target.disabled = false;
+        refresh();
+        ctx.reloadModels();
+      },
+    },
+    "Start coding helper",
+  );
+  const refresh = async () => {
+    await ctx.refreshOcStatus();
+    const s = ctx.getState().oc;
+    fill(statusEl, h("span", { class: `dot ${s.connected ? "ok" : "bad"}` }), h("b", {}, s.connected ? "Connected and ready" : "Not running"));
+    startBtn.hidden = !!s.connected;
+  };
+  refresh();
+  return [
+    section(
+      "Your coding helper",
+      "OpenChat uses OpenCode as its coding helper: it does the real work on your computer when you ask for things like a website or a fix. You don't need to open it yourself.",
+      h("div", { class: "card" }, statusEl, h("div", { style: { marginTop: "10px" } }, startBtn)),
+      toggle("agents.opencode.autoStart", "Start it automatically", "Recommended. OpenChat starts your coding helper whenever it needs it."),
+      text("agents.opencode.directory", "Folder for its work", "Where new projects and changes should go. Leave empty to use the default.", { placeholder: "e.g. /home/you/projects" }),
+      toggle("delegation.confirmBeforeSend", "Ask me before starting a job", "OpenChat shows what it's about to ask for and waits for you to say go."),
+    ),
+  ];
+}
+
 async function agents() {
+  if (isSimple() && !S().general.showAdvanced) return agentsSimple();
   const st = ctx.getState();
   const oc = S().agents.opencode;
   let catalog = [];
@@ -607,6 +675,86 @@ async function agents() {
         ),
       ),
       h("details", {}, h("summary", { class: "d", style: { cursor: "pointer", fontSize: "12px", color: "var(--muted)" } }, "Or add it to opencode.json yourself"), snippet(JSON.stringify({ agent: { [st.boot.chatAgent.name]: st.boot.chatAgent.config } }, null, 2))),
+    ),
+  ];
+}
+
+async function live() {
+  const st = ctx.getState();
+  const voices = [["", "Default"], ...(st.boot.liveVoices || []).map((v) => [v, v])];
+  const modelSel = h("select", { class: "select", "aria-label": "Voice model" }, h("option", { value: "" }, "Automatic (best available)"));
+  if (S().live.model) modelSel.append(h("option", { value: S().live.model, selected: true }, S().live.model));
+  modelSel.addEventListener("change", () => save({ live: { model: modelSel.value } }));
+  if (S().live.hasKey && showAdv()) {
+    get("/api/live/models")
+      .then((r) => {
+        const cur = S().live.model;
+        fill(modelSel, h("option", { value: "" }, `Automatic (${r.recommended})`), ...r.models.map((m) => h("option", { value: m.id, selected: m.id === cur }, m.id)));
+      })
+      .catch((e) => toast(e.message, "err", 6000));
+  }
+  return [
+    section(
+      "Talk with OpenChat",
+      "Press Talk and just speak. You can interrupt it any time, and it can do things for you: ask your coding helper to build or fix something, remember things, and show you results.",
+      text("live.apiKey", "Gemini API key", "Live voice uses Google Gemini. Get a free key at aistudio.google.com/apikey and paste it here. It stays on this computer.", { type: "password", placeholder: "Paste your key" }),
+      select("live.voice", "Voice", null, voices),
+      toggle("live.showCaptions", "Show captions", "Show what you and OpenChat say as text while you talk."),
+    ),
+    showAdv()
+      ? section(
+          "Advanced",
+          null,
+          row("Voice model", "Native-audio models sound most natural and handle interruptions best.", modelSel),
+          text("live.language", "Spoken language", "A code like en-US or hi-IN. Leave empty for automatic.", { placeholder: "automatic" }),
+        )
+      : null,
+  ].filter(Boolean);
+}
+
+async function updates() {
+  const box = h("div", { class: "card" }, h("div", { class: "empty-note" }, "Checking for updates…"));
+  const draw = (st) => {
+    if (!st.supported) {
+      fill(box, h("div", {}, st.reason || "Updates aren't available for this install."));
+      return;
+    }
+    fill(
+      box,
+      h("div", { class: "row-flex" }, h("span", { class: `dot ${st.behind ? "busy" : "ok"}` }), h("b", {}, st.behind ? `An update is ready (${st.behind} change${st.behind === 1 ? "" : "s"})` : "You're on the latest version")),
+      st.offline ? h("div", { class: "warn-note", style: { marginTop: "6px" } }, st.reason) : null,
+      st.behind ? h("ul", { class: "w-list" }, st.changes.map((c) => h("li", {}, c))) : null,
+      st.behind
+        ? h(
+            "button",
+            {
+              class: "btn primary",
+              style: { marginTop: "10px" },
+              onclick: async (e) => {
+                e.target.disabled = true;
+                try {
+                  const r = await post("/api/update/apply", {});
+                  toast(r.updated ? "Updated. OpenChat is restarting…" : "Already up to date", "ok", 6000);
+                } catch (err) {
+                  toast(err.message, "err", 8000);
+                  e.target.disabled = false;
+                }
+              },
+            },
+            "Update now",
+          )
+        : null,
+      h("div", { class: "d", style: { marginTop: "8px", fontSize: "12px", color: "var(--muted)" } }, `Version ${ctx.getState().boot.version} · ${st.branch} @ ${st.current}`),
+    );
+  };
+  get("/api/update/status").then(draw).catch((e) => fill(box, h("div", {}, e.message)));
+  return [
+    section(
+      "Updates",
+      "OpenChat updates itself from GitHub. You never need to download it again: it can update automatically, or you can tell your coding agent “update OpenChat”.",
+      box,
+      toggle("updates.auto", "Update automatically", "Installs new versions in the background when you're not in the middle of something."),
+      row("Check again", null, h("button", { class: "btn sm", onclick: () => (fill(box, h("div", { class: "empty-note" }, "Checking…")), get("/api/update/status").then(draw).catch((e) => toast(e.message, "err"))) }, "Check now")),
     ),
   ];
 }

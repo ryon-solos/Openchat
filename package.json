@@ -1,6 +1,6 @@
 {
   "name": "openchat",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A chat app wired straight into OpenCode: chat with OpenCode's models, delegate coding work, and let OpenCode read and write your chats over MCP.",
   "type": "module",
   "license": "MIT",
@@ -11,10 +11,12 @@
     "start": "node bin/openchat.js start",
     "mcp": "node bin/openchat.js mcp",
     "doctor": "node bin/openchat.js doctor",
+    "setup": "node bin/openchat.js setup",
+    "update": "node bin/openchat.js update",
     "test": "node --test test/*.test.js"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "files": [
     "bin",
@@ -22,6 +24,7 @@
     "public",
     "AGENTS.md",
     "README.md",
+    "SETUP.md",
     "LICENSE"
   ]
 }

@@ -110,6 +110,7 @@ export class Store {
         archived: !!conv.archived,
         source: conv.source || "user",
         messageCount: conv.messages.length,
+        summary: conv.summary || undefined,
       };
       const items = index.items.filter((c) => c.id !== conv.id);
       items.push(summary);

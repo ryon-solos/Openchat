@@ -35,6 +35,8 @@ export function defaultSettings() {
   return {
     version: 1,
     general: {
+      simpleMode: true, // beginner-friendly UI and plain-language replies
+      showAdvanced: false,
       sendOnEnter: true,
       autoScroll: true,
       notifications: false,
@@ -117,6 +119,17 @@ export function defaultSettings() {
     data: {
       saveHistory: true,
     },
+    live: {
+      apiKey: "", // Gemini API key (aistudio.google.com)
+      model: "", // empty = pick the best live-capable model automatically
+      voice: "Puck",
+      language: "", // e.g. en-US; empty = automatic
+      showCaptions: true,
+    },
+    updates: {
+      auto: true,
+      checkHours: 6,
+    },
   };
 }
 
@@ -170,6 +183,8 @@ export function publicSettings(settings) {
   const s = structuredClone(settings);
   s.connections = s.connections.map((c) => ({ ...c, apiKey: maskSecret(c.apiKey), hasKey: !!c.apiKey }));
   s.agents.opencode.password = maskSecret(s.agents.opencode.password);
+  s.live.hasKey = !!s.live.apiKey;
+  s.live.apiKey = maskSecret(s.live.apiKey);
   return s;
 }
 
@@ -178,6 +193,9 @@ export function applySettingsPatch(current, patch) {
   const next = mergeKnown(defaultSettings(), current, patch);
   const pw = patch?.agents?.opencode?.password;
   if (typeof pw === "string" && pw.startsWith(MASK_PREFIX)) next.agents.opencode.password = current.agents.opencode.password;
+  const gk = patch?.live?.apiKey;
+  if (typeof gk === "string" && gk.startsWith(MASK_PREFIX)) next.live.apiKey = current.live.apiKey;
+  if (typeof gk === "string" && !gk.startsWith(MASK_PREFIX)) next.live.apiKey = gk.trim();
   if (Array.isArray(patch?.connections)) {
     next.connections = patch.connections
       .map((c) => {
