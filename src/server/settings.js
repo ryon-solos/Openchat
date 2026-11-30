@@ -31,6 +31,7 @@ export const API_PRESETS = {
     ports: [3001, 31415], // Docker / from source use 3001; the desktop app uses 31415
     models: ["auto", "auto:fast", "auto:smart"],
     recommended: true,
+    router: true, // pools many upstream models: see availability.js classifyRouter
     local: true,
     keyHint: "Your unified key from FreeLLMAPI's Keys page (starts with freellmapi-)",
     about: "Free. Pools the free tiers of dozens of providers behind one key and picks a working model for you. Runs on your computer (desktop app or Docker): install it from github.com/tashfeenahmed/freellmapi, add a few free provider keys in its dashboard, then paste its unified key here.",
@@ -60,6 +61,7 @@ export const API_PRESETS = {
     ports: [7050],
     models: [],
     local: true,
+    router: true,
     keyHint: "An incoming token created in TokenRouter's admin page",
     about: "Self-hosted router: one endpoint in front of your own provider keys. Model names look like provider/model.",
     keyUrl: "https://github.com/lkarlslund/tokenrouter",
@@ -92,7 +94,7 @@ export const GEMINI_MODELS = ["gemini-flash-latest", "gemini-pro-latest", "gemin
 
 export function defaultSettings() {
   return {
-    version: 3,
+    version: 4,
     general: {
       simpleMode: true, // beginner-friendly UI and plain-language replies
       openAsApp: true, // the app-menu launcher opens OpenChat in its own window (with its icon)
@@ -143,7 +145,7 @@ export function defaultSettings() {
       geminiModels: [], // extra Gemini model ids added by hand
       titleModel: "", // empty = same as selected
       temperature: null,
-      maxTokens: 16000,
+      maxTokens: null, // null = the provider's own limit (Claude needs one: 16000 is used there)
       autoTitle: true,
       systemPromptExtra: "",
     },
@@ -219,6 +221,9 @@ export function normalizeSettings(raw) {
   if (raw && Object.keys(raw).length && !(Number(raw.version) >= 2)) merged.agents.opencode.autoStart = true;
   // v3: chat no longer goes through OpenCode's models; Gemini is the default.
   if (/^opencode:/.test(merged.model.selected)) merged.model.selected = "";
+  // v4: stop asking every provider for 16000-token replies by default; free
+  // models often allow less and reject (or fail over on) the request.
+  if (raw && Object.keys(raw).length && !(Number(raw.version) >= 4) && merged.model.maxTokens === 16000) merged.model.maxTokens = null;
   merged.version = defaults.version;
   merged.connections = (Array.isArray(raw?.connections) ? raw.connections : []).map(normalizeConnection).filter(Boolean);
   return merged;

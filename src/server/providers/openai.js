@@ -47,10 +47,16 @@ export async function* streamOpenAI({ connection, model, system, messages, tempe
   if (!res.ok) {
     const text = await res.text().catch(() => "");
     let msg = text;
+    let code = "";
     try {
-      msg = JSON.parse(text).error?.message || text;
+      const j = JSON.parse(text);
+      msg = j.error?.message || j.message || text;
+      code = j.error?.code || j.code || "";
     } catch {}
-    throw Object.assign(new Error(`${connection.name} error ${res.status}: ${msg.slice(0, 500)}`), { status: res.status });
+    throw Object.assign(new Error(`${connection.name} error ${res.status}: ${String(msg).slice(0, 500)}`), {
+      status: res.status,
+      hint: errorHint(connection, res.status, code, String(msg), res.headers.get("retry-after")),
+    });
   }
   const sources = new Map();
   for await (const evt of parseSSE(res.body, signal)) {
@@ -86,4 +92,21 @@ export async function listOpenAIModels(connection) {
     .filter(Boolean)
     .map((id) => id.replace(/^models\//, ""))
     .sort();
+}
+
+// A plain-words explanation for errors that have a clear fix. Routers like
+// FreeLLMAPI return long messages with an attempt trail; this is the gist.
+export function errorHint(connection, status, code, message, retryAfter) {
+  const who = connection.name;
+  const wait = Number(retryAfter) > 0 ? ` Try again in about ${Math.max(1, Math.round(Number(retryAfter) / 60))} min.` : " Try again in a little while.";
+  if (status === 401) return connection.preset === "freellmapi" ? `${who} didn't accept the key. Copy the unified key (it starts with freellmapi-) from FreeLLMAPI's Keys page into Settings → AI models & keys.` : `${who} didn't accept the API key. Check it in Settings → AI models & keys.`;
+  if (code === "no_providers_configured" || /no providers with an enabled key/i.test(message)) return `${who} has no provider keys yet. Open its dashboard, add a few free provider keys (Groq, Google, OpenRouter, Cerebras…), then try again.`;
+  if (code === "provider_authentication_failed") return `The provider keys inside ${who} were rejected by those providers (invalid or expired). Check them in ${who}'s dashboard.`;
+  if (code === "context_length_exceeded" || status === 413) return `This chat is too long for the models ${who} can use right now. Start a new chat, or pick a model with a bigger context.`;
+  if (code === "quota_exceeded") return `${who}'s monthly budget is used up. Raise the cap in its dashboard or wait until next month.`;
+  if (code === "rate_limit_exceeded" || (status === 429 && connection.preset === "freellmapi")) return `All of ${who}'s free models are busy or rate-limited right now.${wait} Adding more provider keys in ${who} helps.`;
+  if (status === 429) return `${who} is rate-limiting requests right now.${wait}`;
+  if (code === "upstream_unhealthy" || status === 502 || status === 503) return `${who}'s upstream providers are failing right now.${wait}`;
+  if (status === 402) return `${who} says this model needs credit. Pick a free model, or add credit to your account.`;
+  return null;
 }

@@ -106,3 +106,12 @@ test("availability: HTTP answers map to clear reasons", async () => {
   assert.equal(classify(400, "max_tokens must be at least 32").ok, true, "parameter quirks don't hide a model");
   assert.equal(classify(503, "overloaded").transient, true);
 });
+
+test("routers: only a wrong key, no provider keys or an unknown model hide their models", async () => {
+  const { classifyRouter } = await import("../src/server/providers/availability.js");
+  assert.equal(classifyRouter(429, "All models rate-limited. Last error: Insufficient credits").ok, true);
+  assert.equal(classifyRouter(502, "All 3 attempted provider key(s) failed authentication").ok, true);
+  assert.equal(classifyRouter(413, "too large").ok, true);
+  assert.equal(classifyRouter(401, "Invalid API key").ok, false);
+  assert.match(classifyRouter(503, "Model 'auto' has no providers with an enabled key.").reason, /No provider keys/);
+});

@@ -458,6 +458,7 @@ function openVoice() {
 function friendlyError(msg) {
   if (!simple()) return msg;
   const why = /Tried to start it: (.*?)(?: Start OpenCode from|$)/.exec(msg)?.[1];
+  if (/isn't reachable at/i.test(msg)) return msg.replace(/^.*?(\S+ isn't reachable)/, "$1");
   if (/No AI is connected|Google AI Studio key/i.test(msg)) return "I can't answer yet: no AI is connected. Add your free Google AI Studio key (Settings → AI models & keys).";
   if (/No chat model available/i.test(msg))
     return why
@@ -1162,13 +1163,23 @@ function fillAssistant(el, m, streaming = false) {
   (m.tasks || []).forEach((id) => parts.push(taskCardFor(id)));
   (m.widgets || []).forEach((w) => parts.push(renderWidget(w)));
   if (m.error) {
+    // The plain-words reason when there is one, else a friendly summary; the
+    // full error is one click away (simple mode used to hide it entirely).
+    const full = h("div", { class: "error-detail mono", hidden: true }, m.error);
+    const shown = m.errorHint || friendlyError(m.error);
     parts.push(
       h(
         "div",
         { class: "error-box" },
-        h("span", { class: "grow", title: m.error }, friendlyError(m.error)),
+        h(
+          "span",
+          { class: "grow", title: m.error },
+          shown,
+          shown !== m.error ? h("button", { class: "linkish", onclick: (e) => ((full.hidden = !full.hidden), (e.target.textContent = full.hidden ? "Details" : "Hide details")) }, "Details") : null,
+          full,
+        ),
         h("button", { class: "btn sm", onclick: () => regenerate(m) }, "Retry"),
-        /model|api key|OpenCode/i.test(m.error) ? h("button", { class: "btn sm", onclick: () => showSettings(simple() ? "agents" : "models") }, "Settings") : null,
+        /model|key|OpenCode|reachable|provider/i.test(m.error) ? h("button", { class: "btn sm", onclick: () => showSettings(/OpenCode/.test(m.error) ? "agents" : "models") }, "Settings") : null,
       ),
     );
   }
@@ -1350,6 +1361,7 @@ function handleStream(convId, messageId, evt) {
       break;
     case "error":
       live.msg.error = evt.error;
+      if (evt.hint) live.msg.errorHint = evt.hint;
       break;
     case "done": {
       S.live.delete(messageId);
