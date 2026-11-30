@@ -16,12 +16,27 @@ const keyTag = (key) => (key ? crypto.createHash("sha256").update(key).digest("h
 
 // Turns an HTTP answer into { ok, reason }. `transient` errors (rate limits,
 // overloaded servers) don't tell us anything, so they count as available.
+// Routers (FreeLLMAPI, TokenRouter) pool many upstream models and fail over
+// between them, so most of their errors describe a passing state of the pool
+// ("all models rate-limited", "upstream timed out"), not whether the model can
+// work. Only these mean it can't, until the user fixes something.
+export function classifyRouter(status, message = "") {
+  const m = String(message);
+  if (status >= 200 && status < 300) return { ok: true };
+  if (status === 401) return { ok: false, reason: "The key was rejected" };
+  if (status === 503 && /no_providers_configured|no providers with an enabled key|no provider keys/i.test(m)) return { ok: false, reason: "No provider keys added yet (add some in its dashboard)" };
+  if (status === 404 && /model_not_found|not found|removed/i.test(m)) return { ok: false, reason: "No such model in this router" };
+  return { ok: true, transient: true };
+}
+
 export function classify(status, message = "") {
   const m = String(message);
   if (status >= 200 && status < 300) return { ok: true };
   if (status === 429) {
     if (/limit:\s*0\b/.test(m)) return { ok: false, reason: "Not included in your free plan" };
-    if (/insufficient_quota|exceeded your current quota.*billing|credit/i.test(m)) return { ok: false, reason: "No credit left on this account" };
+    // Only OpenAI-style "no quota at all" counts; a router's "all models busy"
+    // message often mentions credits or quotas of its upstreams.
+    if (/insufficient_quota|exceeded your current quota/i.test(m)) return { ok: false, reason: "No credit left on this account" };
     return { ok: true, transient: true };
   }
   if (status === 402) return { ok: false, reason: "Needs credit (paid model)" };
@@ -80,7 +95,7 @@ async function probeConnection(c, model) {
   } catch (err) {
     return { ok: false, reason: API_PRESETS[c.preset]?.local ? "Not running on this computer" : `Can't reach ${c.name}`, offline: true };
   }
-  const r = classify(res.status, res.ok ? "" : await readError(res));
+  const r = (API_PRESETS[c.preset]?.router ? classifyRouter : classify)(res.status, res.ok ? "" : await readError(res));
   if (r.reason === "The key was rejected" && c.preset === "freellmapi") r.reason = "Wrong key: copy the unified key (starts with freellmapi-) from FreeLLMAPI";
   return r;
 }
@@ -101,7 +116,7 @@ export class ModelAvailability {
     if (modelId.startsWith("gemini/")) return keyTag(s.live.apiKey);
     const id = /^api:([^/]+)\//.exec(modelId)?.[1];
     const c = s.connections.find((x) => x.id === id);
-    return c ? keyTag(`${c.apiKey}|${c.baseUrl}`) : "gone";
+    return c ? keyTag(`${c.apiKey}|${c.baseUrl}|${API_PRESETS[c.preset]?.router ? "router2" : "v1"}`) : "gone";
   }
 
   // status for one model: "ok" | "unavailable" | "unknown"

@@ -364,8 +364,9 @@ export class ChatService {
     } catch (err) {
       const aborted = ctrl.signal.aborted;
       assistantMsg.error = aborted ? null : err.message;
+      if (!aborted && err.hint) assistantMsg.errorHint = err.hint;
       assistantMsg.stopped = aborted || undefined;
-      if (!aborted) out.send({ type: "error", error: err.message });
+      if (!aborted) out.send({ type: "error", error: err.message, hint: err.hint || undefined });
     } finally {
       this.active.delete(conv.id);
       signal?.removeEventListener("abort", onAbort);

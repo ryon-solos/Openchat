@@ -712,3 +712,5 @@ html[data-codewrap="1"] .codeblock pre { white-space: pre-wrap; word-break: brea
 .model-status .why-s { color: var(--muted); }
 .conn-body .field.inline.listall { align-self: auto; align-items: flex-start; }
 .conn-body .field.inline.listall .switch { margin-top: 1px; }
+.error-box .linkish { background: none; border: 0; padding: 0 0 0 8px; color: var(--muted); text-decoration: underline; cursor: pointer; font-size: 12px; }
+.error-box .error-detail { display: block; margin-top: 6px; font-size: 11.5px; white-space: pre-wrap; word-break: break-word; color: var(--muted); max-height: 160px; overflow: auto; }

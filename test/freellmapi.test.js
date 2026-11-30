@@ -17,7 +17,7 @@ process.env.XDG_STATE_HOME ??= fs.mkdtempSync(path.join(os.tmpdir(), "openchat-x
 process.env.OPENCHAT_NO_AUTO_UPDATE = "1";
 
 const KEY = "freellmapi-unified-123";
-const fla = { providers: true, chats: [] };
+const fla = { providers: true, chats: [], mode: "ok" };
 const server = http.createServer(async (req, res) => {
   let raw = "";
   for await (const c of req) raw += c;
@@ -39,6 +39,11 @@ const server = http.createServer(async (req, res) => {
   if (req.url === "/v1/chat/completions") {
     const b = JSON.parse(raw);
     if (!fla.providers) return send(503, { error: { message: `Model '${b.model}' has no providers with an enabled key.`, type: "service_unavailable", code: "no_providers_configured" } });
+    if (fla.mode === "ratelimited") {
+      res.setHeader("retry-after", "120");
+      return send(429, { error: { message: "All models rate-limited after 4 attempts. Soonest cooldown reset in 2m. Attempt trail: groq/llama (rate_limited), openrouter/x (out_of_credits). Last error: Insufficient credits. Add more credits.", type: "rate_limit_error", code: "rate_limit_exceeded" } });
+    }
+    if (fla.mode === "badkeys") return send(502, { error: { message: "All 3 attempted provider key(s) failed authentication. Check the provider keys in the dashboard.", type: "provider_error", code: "provider_authentication_failed" } });
     if (!b.stream) return send(200, { choices: [{ message: { content: "H" } }] });
     fla.chats.push(b);
     res.writeHead(200, { "content-type": "text/event-stream", "x-routed-via": "groq/llama-3.3-70b-versatile" });
@@ -112,4 +117,29 @@ test("FreeLLMAPI problems say what to fix; Show all models lists only what it ca
   assert.ok(all.includes("llama-3.3-70b-versatile"));
   assert.ok(all.includes("fusion"));
   assert.ok(!all.includes("mistral-large-latest"), "models FreeLLMAPI has no key for are left out");
+});
+
+test("a busy FreeLLMAPI pool isn't mistaken for 'no credit', and chat errors explain the fix", async () => {
+  const c = app.getSettings().connections[0];
+  await app.saveSettings(applySettingsPatch(app.getSettings(), { connections: [{ ...c, apiKey: KEY, listAll: false }] }));
+  const chatOnce = async () => {
+    const r = await fetch(base + "/api/chat", { method: "POST", headers: { authorization: `Bearer ${app.token}`, "content-type": "application/json" }, body: JSON.stringify({ content: "hello", model: "api:fla/auto" }) });
+    return (await r.text()).split("\n").filter(Boolean).map((l) => JSON.parse(l)).find((e) => e.type === "done").message;
+  };
+
+  fla.mode = "ratelimited";
+  const m = (await call("POST", "/api/models/check")).models.find((x) => x.id === "api:fla/auto");
+  assert.equal(m.status, "ok", "an 'all models rate-limited … credits' answer is a passing state, not a missing account");
+  let msg = await chatOnce();
+  assert.match(msg.errorHint, /All of FreeLLMAPI's free models are busy or rate-limited right now\. Try again in about 2 min/);
+  assert.match(msg.error, /Attempt trail/, "the full error is still kept for Details");
+
+  fla.mode = "badkeys";
+  msg = await chatOnce();
+  assert.match(msg.errorHint, /provider keys inside FreeLLMAPI were rejected/);
+
+  fla.mode = "ok";
+  msg = await chatOnce();
+  assert.equal(msg.content, "Hello from FreeLLMAPI");
+  assert.equal(fla.chats.at(-1).max_tokens, undefined, "no 16000-token request by default: the provider's own limit applies");
 });
