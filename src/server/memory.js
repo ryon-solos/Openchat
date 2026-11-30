@@ -27,7 +27,7 @@ export class MemoryService {
       doc.items.push(created);
       return doc;
     });
-    this.bus.publish("memory.updated", {});
+    this.bus.publish("memory.updated", { added: created });
     return created;
   }
 

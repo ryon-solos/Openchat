@@ -274,6 +274,22 @@ export const TOOLS = [
     },
   },
   {
+    name: "openchat_update",
+    description:
+      "Update OpenChat to the latest version from GitHub and restart it. Use when the user asks to update OpenChat. Set check_only to just see whether an update exists.",
+    inputSchema: { type: "object", properties: { check_only: { type: "boolean", description: "Only check, don't install" } }, additionalProperties: false },
+    run: async ({ check_only }) => {
+      if (check_only) {
+        const st = await api("GET", "/api/update/status");
+        if (!st.supported) return st.reason;
+        return st.behind ? `An update is available (${st.behind} change(s)):\n- ${st.changes.join("\n- ")}` : "OpenChat is up to date.";
+      }
+      const r = await api("POST", "/api/update/apply", {});
+      if (!r.updated) return "OpenChat is already up to date.";
+      return `Updated OpenChat (${r.from} → ${r.to}) and ${r.restarting ? "restarted it" : "it will use the new version on next start"}. Changes:\n- ${(r.changes || []).join("\n- ")}\nTell the user to restart OpenCode so it picks up the updated OpenChat tools.`;
+    },
+  },
+  {
     name: "openchat_open_url",
     description: "Get the local URL of the OpenChat web app, to tell the user where to open it.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
@@ -285,7 +301,7 @@ export const TOOLS = [
 ];
 
 const INSTRUCTIONS =
-  "OpenChat is the user's chat app, connected to you. Tasks sent from OpenChat contain an 'OpenChat task id'; when you finish one, call openchat_report_task_result. Use openchat_read_conversation for requirements discussed in chat, openchat_get_user_context for the user's preferences, openchat_send_message to post updates the user will see, and openchat_ask_user when you need a decision.";
+  "OpenChat is the user's chat app, connected to you. Tasks sent from OpenChat contain an 'OpenChat task id'; when you finish one, call openchat_report_task_result. Use openchat_read_conversation for requirements discussed in chat, openchat_get_user_context for the user's preferences, openchat_send_message to post updates the user will see, and openchat_ask_user when you need a decision. When the user asks to update OpenChat, call openchat_update.";
 
 // ---------- JSON-RPC plumbing ----------
 function reply(id, result) {

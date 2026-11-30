@@ -17,6 +17,9 @@ import { TaskService } from "./tasks.js";
 import { MemoryService } from "./memory.js";
 import { QuestionService } from "./questions.js";
 import { ChatService, summarize, condenseSession } from "./chat.js";
+import { LiveService, listLiveModels, pickLiveModel, LIVE_VOICES, FALLBACK_LIVE_MODEL } from "./live.js";
+import { acceptWebSocket, rejectUpgrade } from "./ws.js";
+import { updateStatus, applyUpdate, restartProcess } from "./updater.js";
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -36,7 +39,7 @@ export function mcpConfigSnippet() {
     mcp: {
       openchat: {
         type: "local",
-        command: ["node", bin, "mcp"],
+        command: [process.execPath, bin, "mcp"],
         enabled: true,
       },
     },
@@ -60,6 +63,8 @@ export async function createApp({ port = appPort(), home = dataDir() } = {}) {
   const questions = new QuestionService({ bus });
   const tasks = await new TaskService({ store, bus, registry, getSettings }).init();
   const chat = new ChatService({ store, bus, registry, catalog, tasks, memory, getSettings });
+  const live = new LiveService({ bus, chat, tasks, memory, getSettings });
+  let lastUpdate = null;
 
   // Surface coarse OpenCode activity to the UI (not token deltas: too chatty).
   const oc = registry.opencode;
@@ -99,6 +104,8 @@ export async function createApp({ port = appPort(), home = dataDir() } = {}) {
       dataDir: home,
       mcpConfig: mcpConfigSnippet(),
       chatAgent: { name: CHAT_AGENT_NAME, config: CHAT_AGENT_CONFIG },
+      liveVoices: LIVE_VOICES,
+      update: lastUpdate,
     })],
     ["GET", "/api/settings", async () => publicSettings(settings)],
     ["PATCH", "/api/settings", async ({ body }) => {
@@ -329,6 +336,33 @@ export async function createApp({ port = appPort(), home = dataDir() } = {}) {
     ["POST", "/api/opencode/sessions/:id/abort", async ({ params, body }) => (await oc.abort(params.id, body.directory || undefined), { ok: true })],
     ["GET", "/api/opencode/sessions/:id/diff", async ({ params, url }) => ({ items: await oc.diff(params.id, url.searchParams.get("directory") || undefined) })],
 
+    // live voice
+    ["GET", "/api/live/models", async () => {
+      if (!settings.live.apiKey) throw new HttpError(400, "Add a Gemini API key first.");
+      const models = await listLiveModels(settings.live.apiKey);
+      return { models, recommended: pickLiveModel(models), fallback: FALLBACK_LIVE_MODEL };
+    }],
+
+    // updates
+    ["GET", "/api/update/status", async ({ url }) => {
+      lastUpdate = await updateStatus({ fetch: url.searchParams.get("fetch") !== "0" });
+      bus.publish("update.status", lastUpdate);
+      return lastUpdate;
+    }],
+    ["POST", "/api/update/apply", async ({ body }) => {
+      const r = await applyUpdate();
+      lastUpdate = await updateStatus({ fetch: false });
+      const restarting = r.updated && body.restart !== false && !process.env.OPENCHAT_NO_RESTART;
+      bus.publish("update.applied", { ...r, restarting });
+      if (restarting) restartProcess(close);
+      return { ...r, restarting };
+    }],
+    ["POST", "/api/restart", async () => {
+      if (process.env.OPENCHAT_NO_RESTART) return { restarting: false };
+      restartProcess(close);
+      return { restarting: true };
+    }],
+
     // data controls
     ["GET", "/api/export", async () => {
       const convs = [];
@@ -369,7 +403,7 @@ export async function createApp({ port = appPort(), home = dataDir() } = {}) {
         "content-type": MIME[".html"],
         "cache-control": "no-store",
         "content-security-policy":
-          "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; media-src 'self' blob: data:; frame-ancestors 'none'",
+          "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' ws://127.0.0.1:* ws://localhost:*; media-src 'self' blob: data:; frame-ancestors 'none'",
         "x-frame-options": "DENY",
         "referrer-policy": "no-referrer",
       });
@@ -412,6 +446,15 @@ export async function createApp({ port = appPort(), home = dataDir() } = {}) {
       if (status >= 500 && process.env.OPENCHAT_DEBUG) console.error(err);
     }
   });
+  server.on("upgrade", (req, socket, head) => {
+    const url = new URL(req.url, `http://${DEFAULT_HOST}:${port}`);
+    if (!hostAllowed(req.headers.host, port)) return rejectUpgrade(socket, 421, "Host not allowed");
+    if (req.headers.origin && !originAllowed(req.headers.origin, port)) return rejectUpgrade(socket, 403, "Cross-origin requests are not allowed");
+    if (url.pathname !== "/api/live") return rejectUpgrade(socket, 404, "Not found");
+    if (!tokenMatches(requestToken(req, url), token)) return rejectUpgrade(socket, 401, "Unauthorized");
+    const ws = acceptWebSocket(req, socket, head);
+    if (ws) live.handle(ws);
+  });
   server.requestTimeout = 0; // chat streams can run for minutes
   server.headersTimeout = 60000;
 
@@ -425,17 +468,44 @@ export async function createApp({ port = appPort(), home = dataDir() } = {}) {
       if (settings.agents.opencode.autoStart) oc.startServer().catch((e) => console.error(`[openchat] auto-start OpenCode failed: ${e.message}`));
       else oc.status().catch(() => {});
     }
+    scheduleUpdates();
     return server;
   }
 
+  // Automatic updates: check now and then; apply when nothing is in progress.
+  let updateTimer = null;
+  function scheduleUpdates() {
+    if (process.env.OPENCHAT_NO_AUTO_UPDATE) return;
+    const tick = async () => {
+      try {
+        lastUpdate = await updateStatus();
+        bus.publish("update.status", lastUpdate);
+        const idle = chat.active.size === 0 && live.sessions.size === 0;
+        if (settings.updates.auto && lastUpdate.supported && lastUpdate.behind > 0 && !lastUpdate.dirty && !lastUpdate.ahead && idle) {
+          const r = await applyUpdate();
+          if (r.updated) {
+            bus.publish("update.applied", { ...r, restarting: true });
+            restartProcess(close);
+            return;
+          }
+        }
+      } catch {}
+      updateTimer = setTimeout(tick, Math.max(1, settings.updates.checkHours || 6) * 3600_000);
+      updateTimer.unref?.();
+    };
+    updateTimer = setTimeout(tick, 20_000);
+    updateTimer.unref?.();
+  }
+
   async function close() {
+    clearTimeout(updateTimer);
     oc.stopEvents();
     tasks.stop();
     await new Promise((r) => server.close(r));
     server.closeAllConnections?.();
   }
 
-  return { server, listen, close, token, port, store, chat, tasks, memory, registry, questions, getSettings, saveSettings, bus };
+  return { server, listen, close, token, port, store, chat, tasks, memory, registry, questions, live, getSettings, saveSettings, bus };
 }
 
 function snippetAround(text, q) {

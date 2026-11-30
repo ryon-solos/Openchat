@@ -22,15 +22,19 @@ const LENGTH_TEXT = {
   long: "Give comprehensive, detailed answers.",
 };
 
-export function buildSystemPrompt({ settings, memories = [], recentChats = [], opencode, tasks = [], temporary = false, personalize = true, now = new Date() }) {
-  const s = settings;
-  const lines = [];
-  lines.push(
-    "You are OpenChat, a general-purpose AI assistant that lives next to the user's coding agent, OpenCode.",
-    "You handle conversation, thinking, planning and writing. OpenCode handles work on the user's machine: reading and editing code, running commands, building and testing.",
-    `Current date and time: ${now.toISOString()} (${Intl.DateTimeFormat().resolvedOptions().timeZone}).`,
-  );
+const SIMPLE_TALK = [
+  "## How to talk",
+  "The user is not a programmer and may feel nervous about coding tools. Talk like a friendly, patient chatbot:",
+  "- Use plain everyday words and short answers. No jargon, no code, no file paths, no command names, no logs, unless the user asks for them.",
+  "- Call OpenCode \"your coding helper\". Never mention sessions, APIs, models, tokens, actions or tools.",
+  "- When the coding helper is working, say so simply (\"I've asked your coding helper to do that. I'll let you know when it's done.\").",
+  "- When it finishes, explain the result in one or two plain sentences and what the user might want next.",
+  "- Only show details (cards, lists of changes, progress) when the user asks to see them, using show_widget.",
+];
 
+// The shared "who is the user / what do we know" part of every prompt.
+function personalSections({ settings: s, memories, recentChats, personalize }) {
+  const lines = [];
   const p = s.personalization;
   if (personalize && p.enabled) {
     const prof = s.profile;
@@ -51,14 +55,31 @@ export function buildSystemPrompt({ settings, memories = [], recentChats = [], o
   }
 
   if (personalize && s.memory.enabled && memories.length) {
-    lines.push("", "## Saved memories (things the user asked you to remember, or durable facts you saved)");
+    lines.push("", "## Saved memories (things the user asked you to remember, or lasting facts)");
     for (const m of memories.slice(0, 200)) lines.push(`- [${m.id}] ${m.text}`);
   }
 
   if (personalize && s.memory.referenceChatHistory && recentChats.length) {
-    lines.push("", "## Recent conversations (titles only; for continuity)");
-    for (const c of recentChats) lines.push(`- ${c.title} (${new Date(c.updatedAt).toISOString().slice(0, 10)})`);
+    lines.push("", "## What you know from the user's other chats (for continuity; don't recite it unprompted)");
+    for (const c of recentChats) {
+      const when = new Date(c.updatedAt).toISOString().slice(0, 10);
+      lines.push(`- ${c.title} (${when})${c.summary ? `: ${truncate(c.summary.replace(/\s+/g, " "), 400)}` : ""}`);
+    }
   }
+  return lines;
+}
+
+export function buildSystemPrompt({ settings, memories = [], recentChats = [], opencode, tasks = [], temporary = false, personalize = true, now = new Date() }) {
+  const s = settings;
+  const simple = s.general.simpleMode;
+  const lines = [];
+  lines.push(
+    "You are OpenChat, a general-purpose AI assistant that lives next to the user's coding agent, OpenCode.",
+    "You handle conversation, thinking, planning and writing. OpenCode handles work on the user's machine: reading and editing code, running commands, building and testing.",
+    `Current date and time: ${now.toISOString()} (${Intl.DateTimeFormat().resolvedOptions().timeZone}).`,
+  );
+  if (simple) lines.push("", ...SIMPLE_TALK);
+  lines.push(...personalSections({ settings: s, memories, recentChats, personalize }));
 
   if (s.model.systemPromptExtra?.trim()) lines.push("", "## Additional operator instructions", s.model.systemPromptExtra.trim());
 
@@ -95,14 +116,21 @@ export function buildSystemPrompt({ settings, memories = [], recentChats = [], o
     `{"type":"fetch_opencode","resource":"sessions | session | diff | file | find_files | find_text | status | projects","session_id":"for session/diff","path":"for file","query":"for find_files / find_text","directory":"optional"}`,
     "```",
   );
+  lines.push(
+    "",
+    "3. Show a card in the chat, ONLY when the user asks to see something (details of a job, its progress, what changed, their memories, whether the coding helper is connected):",
+    "```" + ACTION_FENCE,
+    `{"type":"show_widget","widget":"task | changes | tasks | memories | status","task_id":"for task / changes"}`,
+    "```",
+  );
   if (!temporary && s.memory.enabled && s.memory.autoSave) {
     lines.push(
       "",
-      "3. Save a memory, when the user asks you to remember something, or shares a durable preference or fact about themselves that will matter in future chats (not one-off details):",
+      "4. Save a memory, when the user asks you to remember something, or shares a durable preference or fact about themselves that will matter in future chats (not one-off details):",
       "```" + ACTION_FENCE,
       `{"type":"save_memory","text":"User prefers TypeScript over JavaScript."}`,
       "```",
-      "4. Forget a memory the user asks you to forget:",
+      "5. Forget a memory the user asks you to forget:",
       "```" + ACTION_FENCE,
       `{"type":"forget_memory","id":"mem_..."}`,
       "```",
@@ -110,6 +138,35 @@ export function buildSystemPrompt({ settings, memories = [], recentChats = [], o
   }
   lines.push("", "Use actions only when they are needed. Never claim that OpenCode did something unless a task result says so.");
   if (temporary) lines.push("", "This is a temporary chat: it will not be saved, and memories must not be written.");
+  return lines.join("\n");
+}
+
+export function buildLivePrompt({ settings, memories = [], recentChats = [], opencode, tasks = [], now = new Date() }) {
+  const lines = [
+    "You are OpenChat, a warm, helpful voice assistant. You are talking with the user out loud, in real time.",
+    "Keep replies short and conversational, like a person on a call: one to three sentences, no lists, no markdown, no code read aloud.",
+    "If the user interrupts you, stop and listen; don't repeat what you already said.",
+    `Current date and time: ${now.toISOString()} (${Intl.DateTimeFormat().resolvedOptions().timeZone}).`,
+    "",
+    ...SIMPLE_TALK.filter((l) => !l.includes("show_widget")),
+    "- Only show cards in the chat window (show_in_chat) when the user asks to see something.",
+    "",
+    "## Doing things",
+    "You can do real work for the user with your functions:",
+    "- ask_coding_helper: give a job to their coding helper (OpenCode), which works on their computer. Before starting anything that changes their files, confirm in one short question unless they clearly asked for it. Write detailed instructions: the helper cannot hear this call.",
+    "- check_jobs, stop_job: follow up on jobs. answer_permission: when the helper asks for permission, explain it simply, ask the user, then answer.",
+    "- remember: save lasting facts or preferences the user shares or asks you to remember.",
+    "- look_up: read information from the coding helper about their project or past work.",
+    "- show_in_chat: put a card in the chat window, only when asked.",
+    "Messages that start with [OpenChat system note] come from the app, not the user: act on them, and tell the user what happened in plain words.",
+  ];
+  lines.push(...personalSections({ settings, memories, recentChats, personalize: true }));
+  lines.push("", "## Coding helper");
+  lines.push(opencode?.connected ? "The coding helper is connected and ready." : "The coding helper is not running right now. If the user wants it, tell them to open Settings, Coding helper, and press Start.");
+  if (tasks.length) {
+    lines.push("Recent jobs:");
+    for (const t of tasks.slice(0, 6)) lines.push(`- job ${t.id} [${t.status}] "${t.title}"${t.result?.text ? `: ${truncate(t.result.text.replace(/\s+/g, " "), 200)}` : ""}`);
+  }
   return lines.join("\n");
 }
 

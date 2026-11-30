@@ -3,6 +3,10 @@ import { h, fill, icon, toast, popover, closePopover, menuItems, confirmDialog, 
 import { renderMarkdown, visibleText } from "./markdown.js";
 import { applyAppearance } from "./theme.js";
 import { openSettings } from "./settings.js";
+import { openLive, isLiveOpen } from "./live.js";
+
+// Simple mode: plain language and no technical details unless asked.
+const simple = () => S.settings?.general.simpleMode !== false;
 
 // ---------------------------------------------------------------- state
 const S = {
@@ -277,10 +281,10 @@ function renderSideFooter() {
       "button",
       { class: "side-row", onclick: () => togglePanel(true), title: S.oc.connected ? `OpenCode ${S.oc.version || ""} at ${S.oc.baseUrl}` : S.oc.error || "OpenCode not reachable" },
       h("span", { class: `dot ${active ? "busy" : S.oc.connected ? "ok" : "bad"}` }),
-      h("span", {}, "OpenCode"),
-      h("span", { class: "sub" }, active ? `${active} running` : S.oc.connected ? "connected" : "offline"),
+      h("span", {}, simple() ? "Coding helper" : "OpenCode"),
+      h("span", { class: "sub" }, active ? (simple() ? "working…" : `${active} running`) : S.oc.connected ? (simple() ? "ready" : "connected") : simple() ? "not running" : "offline"),
     ),
-    h("button", { class: "side-row", onclick: () => showSettings() }, icon("settings"), h("span", {}, "Settings"), h("span", { class: "sub" }, isMac() ? "⌘," : "Ctrl,")),
+    h("button", { class: "side-row", onclick: () => showSettings() }, icon("settings"), h("span", {}, "Settings"), simple() ? null : h("span", { class: "sub" }, isMac() ? "⌘," : "Ctrl,")),
     h("button", { class: "side-row", onclick: () => showSettings("personalization") }, h("span", { class: "avatar" }, name.slice(0, 1).toUpperCase()), h("span", {}, name)),
   );
 }
@@ -306,16 +310,40 @@ function renderTopbar() {
   fill($("topbar"), 
     h("button", { class: "icon-btn only-mobile", "aria-label": "Open sidebar", onclick: toggleSidebar }, icon("menu")),
     S.sidebarCollapsed ? h("button", { class: "icon-btn", "aria-label": "Show sidebar", title: "Show sidebar", onclick: toggleSidebar }, icon("sidebar")) : null,
-    modelBtn,
-    isTemp ? h("span", { class: "temp-pill" }, "temporary") : null,
+    simple() ? h("span", { class: "brand-mark topbar-brand" }, "open", h("b", {}, "chat")) : modelBtn,
+    isTemp ? h("span", { class: "temp-pill" }, simple() ? "not saved" : "temporary") : null,
     h("span", { class: "spacer" }),
     S.current && !S.current.temporary ? h("span", { class: "title" }, S.current.title) : null,
     !S.current || !S.current.messages.length
       ? h("button", { class: `icon-btn ${S.temporary ? "active" : ""}`, title: "Temporary chat: not saved, no memory", "aria-pressed": String(S.temporary), onclick: toggleTemporary }, icon("ghost"))
       : null,
     h("button", { class: "icon-btn only-mobile", "aria-label": "New chat", onclick: () => newChat() }, icon("plus")),
-    h("button", { class: `icon-btn ${S.panelOpen ? "active" : ""}`, title: "OpenCode panel", "aria-label": "OpenCode panel", onclick: () => togglePanel() }, icon("terminal"), active ? h("span", { class: "badge", "aria-label": `${active} active tasks` }, String(active)) : null),
+    h("button", { class: "talk-btn", title: "Talk with OpenChat (live voice)", "aria-label": "Start live voice chat", onclick: openVoice }, icon("waves"), h("span", {}, "Talk")),
+    h("button", { class: `icon-btn ${S.panelOpen ? "active" : ""}`, title: simple() ? "What your coding helper is doing" : "OpenCode panel", "aria-label": simple() ? "Coding helper activity" : "OpenCode panel", onclick: () => togglePanel() }, icon("terminal"), active ? h("span", { class: "badge", "aria-label": `${active} active tasks` }, String(active)) : null),
   );
+}
+
+function openVoice() {
+  if (isLiveOpen()) return;
+  speechSynthesis?.cancel?.();
+  openLive({
+    getState: () => S,
+    renderWidget,
+    renderTaskLine,
+    onClose: (convId) => {
+      loadConversations();
+      if (convId) location.hash = `#/c/${convId}`;
+    },
+  });
+}
+
+function friendlyError(msg) {
+  if (!simple()) return msg;
+  if (/No chat model available/i.test(msg)) return "I can't answer yet because no AI is connected. Open Settings → Coding helper and press Start, or add an AI key.";
+  if (/Cannot reach OpenCode|not reachable/i.test(msg)) return "Your coding helper isn't running right now. Open Settings → Coding helper and press Start.";
+  if (/401|403|api key|invalid.*key/i.test(msg)) return "The AI service didn't accept the key. Check it in Settings.";
+  if (/429|rate|quota/i.test(msg)) return "The AI service is busy or your limit is used up. Try again in a little while.";
+  return "Something went wrong. Please try again.";
 }
 
 function toggleTemporary() {
@@ -446,12 +474,19 @@ function renderThread(jump = false) {
 
 function emptyState() {
   const name = S.settings?.profile.nickname;
-  const starters = [
-    ["chat", "Explain the trade-offs between REST and GraphQL for a small team"],
-    ["opencode", "Ask OpenCode to summarize the structure of my current project"],
-    ["plan", "Help me plan a feature, then send the plan to OpenCode"],
-    ["review", "What did OpenCode change in its latest session?"],
-  ];
+  const starters = simple()
+    ? [
+        ["write", "Help me write a friendly email to my landlord"],
+        ["learn", "Explain how websites work, like I'm new to this"],
+        ["build", "Make me a simple personal website with my name on it"],
+        ["check", "What has my coding helper done today?"],
+      ]
+    : [
+        ["chat", "Explain the trade-offs between REST and GraphQL for a small team"],
+        ["opencode", "Ask OpenCode to summarize the structure of my current project"],
+        ["plan", "Help me plan a feature, then send the plan to OpenCode"],
+        ["review", "What did OpenCode change in its latest session?"],
+      ];
   return h(
     "div",
     { class: "empty-state" },
@@ -459,10 +494,11 @@ function emptyState() {
     h(
       "p",
       {},
-      name ? `What are we working on, ${name}?` : "Chat, plan, and hand work to OpenCode.",
-      S.temporary ? " This temporary chat won't be saved." : "",
-      S.ocChecked && !S.oc.connected ? " OpenCode is offline: start it with “opencode serve”." : "",
+      simple() ? (name ? `Hi ${name}! What can I help with?` : "Hi! What can I help with?") : name ? `What are we working on, ${name}?` : "Chat, plan, and hand work to OpenCode.",
+      S.temporary ? " This chat won't be saved." : "",
+      S.ocChecked && !S.oc.connected ? (simple() ? " (Your coding helper isn't running. I can still chat.)" : " OpenCode is offline: start it with “opencode serve”.") : "",
     ),
+    h("button", { class: "btn talk-big", onclick: openVoice }, icon("waves"), "Talk to me instead"),
     h(
       "div",
       { class: "starters" },
@@ -501,7 +537,14 @@ function renderMessage(m, isLast) {
     const el = h(
       "div",
       { class: "msg user", "data-id": m.id },
-      h("div", { class: "who" }, "you", showTime ? h("span", { class: "time" }, fmtTime(m.createdAt)) : null, m.delegate ? h("span", { class: "chip" }, "→ opencode") : null),
+      h(
+        "div",
+        { class: "who" },
+        "you",
+        showTime ? h("span", { class: "time" }, fmtTime(m.createdAt)) : null,
+        m.voice ? h("span", { class: "chip" }, "🎙 spoken") : null,
+        m.delegate ? h("span", { class: "chip" }, simple() ? "→ coding helper" : "→ opencode") : null,
+      ),
       h("div", { class: "bubble" }, m.content),
       m.attachments?.length
         ? h("div", { class: "attachments" }, m.attachments.map((a) => (a.kind === "image" && a.dataUrl ? h("img", { src: a.dataUrl, alt: a.name }) : h("span", { class: "chip" }, a.name))))
@@ -510,6 +553,23 @@ function renderMessage(m, isLast) {
       actions,
     );
     return el;
+  }
+  if (m.role === "agent" && simple()) {
+    // In simple mode the assistant explains results; the raw report is one click away.
+    const t = m.taskId ? S.tasks.get(m.taskId) : null;
+    const details = h("div", { class: "agent-card", hidden: true }, h("div", { class: "body md", html: renderMarkdown(m.content) }));
+    return h(
+      "div",
+      { class: "msg agent simple", "data-id": m.id },
+      h(
+        "div",
+        { class: "agent-line" },
+        icon("terminal"),
+        h("span", {}, m.taskId ? `Your coding helper ${t?.status === "failed" ? "couldn't finish" : "finished"}${t ? ` “${t.title}”` : ""}.` : "A message from your coding helper."),
+        h("button", { class: "btn ghost sm", onclick: (e) => ((details.hidden = !details.hidden), (e.target.textContent = details.hidden ? "Show details" : "Hide details")) }, "Show details"),
+      ),
+      details,
+    );
   }
   if (m.role === "agent") {
     const long = (m.content || "").length > 900;
@@ -538,30 +598,41 @@ function renderMessage(m, isLast) {
 function fillAssistant(el, m, streaming = false) {
   const st = S.settings;
   const parts = [];
-  parts.push(h("div", { class: "who" }, "openchat", m.model ? h("span", {}, "· " + modelLabel(m.model).name) : null, st.appearance.showTimestamps ? h("span", { class: "time" }, fmtTime(m.createdAt)) : null, m.auto ? h("span", { class: "chip" }, "auto") : null));
+  parts.push(
+    h(
+      "div",
+      { class: "who" },
+      "openchat",
+      m.model && !simple() ? h("span", {}, "· " + modelLabel(m.model).name) : null,
+      st.appearance.showTimestamps ? h("span", { class: "time" }, fmtTime(m.createdAt)) : null,
+      m.voice ? h("span", { class: "chip" }, "🎙 spoken") : null,
+      m.auto && !simple() ? h("span", { class: "chip" }, "auto") : null,
+    ),
+  );
   if (m.reasoning && st.appearance.showReasoning) {
     parts.push(h("details", { class: "reasoning", open: streaming && !m.content }, h("summary", {}, streaming && !m.content ? "thinking…" : "thought process"), h("div", { class: "md", html: renderMarkdown(m.reasoning) })));
   }
   const content = h("div", { class: `md content ${streaming ? "cursor" : ""}`, html: renderMarkdown(m.content, { streaming }) });
   parts.push(content);
   const chips = (m.events || []).map((e) => {
-    if (e.type === "memory_saved") return h("span", { class: "chip ok", title: e.text }, "✓ memory saved");
-    if (e.type === "memory_forgotten") return h("span", { class: "chip" }, "memory forgotten");
-    if (e.type === "memory_skipped") return h("span", { class: "chip warn", title: e.text }, "memory not saved (off/temporary)");
-    if (e.type === "fetched") return h("span", { class: "chip" }, `fetched ${e.resource}${e.detail ? `: ${e.detail}` : ""}`);
-    if (e.type === "action_error") return h("span", { class: "chip err", title: e.text }, "action failed");
+    if (e.type === "memory_saved") return h("span", { class: "chip ok", title: e.text }, simple() ? "✓ I'll remember that" : "✓ memory saved");
+    if (e.type === "memory_forgotten") return h("span", { class: "chip" }, simple() ? "✓ Forgotten" : "memory forgotten");
+    if (e.type === "memory_skipped") return h("span", { class: "chip warn", title: e.text }, simple() ? "Memory is turned off" : "memory not saved (off/temporary)");
+    if (e.type === "fetched") return simple() ? null : h("span", { class: "chip" }, `fetched ${e.resource}${e.detail ? `: ${e.detail}` : ""}`);
+    if (e.type === "action_error") return simple() ? null : h("span", { class: "chip err", title: e.text }, "action failed");
     return null;
   });
-  if (chips.length) parts.push(h("div", { class: "chips" }, chips));
+  if (chips.some(Boolean)) parts.push(h("div", { class: "chips" }, chips));
   (m.tasks || []).forEach((id) => parts.push(taskCardFor(id)));
+  (m.widgets || []).forEach((w) => parts.push(renderWidget(w)));
   if (m.error) {
     parts.push(
       h(
         "div",
         { class: "error-box" },
-        h("span", { class: "grow" }, m.error),
+        h("span", { class: "grow", title: m.error }, friendlyError(m.error)),
         h("button", { class: "btn sm", onclick: () => regenerate(m) }, "Retry"),
-        /model|api key|OpenCode/i.test(m.error) ? h("button", { class: "btn sm", onclick: () => showSettings("models") }, "Settings") : null,
+        /model|api key|OpenCode/i.test(m.error) ? h("button", { class: "btn sm", onclick: () => showSettings(simple() ? "agents" : "models") }, "Settings") : null,
       ),
     );
   }
@@ -729,6 +800,9 @@ function handleStream(convId, messageId, evt) {
     case "events":
       live.msg.events = evt.events;
       break;
+    case "widgets":
+      live.msg.widgets = evt.widgets;
+      break;
     case "error":
       live.msg.error = evt.error;
       break;
@@ -778,7 +852,139 @@ function taskCardFor(id, compact = false) {
       .catch(() => {});
     return ph;
   }
-  return renderTaskCard(t, { compact });
+  return simple() && !compact ? renderTaskLine(t) : renderTaskCard(t, { compact });
+}
+
+// ---------------------------------------------------------------- simple task line & widgets
+const expanded = new Set(); // task ids whose details are open in simple mode
+
+function permWords(p) {
+  const what = p.metadata?.command || p.metadata?.filepath || p.metadata?.url || (p.patterns || []).join(", ");
+  switch (p.permission) {
+    case "bash":
+      return ["run something on your computer:", what];
+    case "edit":
+    case "write":
+      return ["change files:", what];
+    case "read":
+      return ["read files:", what];
+    case "webfetch":
+      return ["visit a website:", what];
+    case "external_directory":
+      return ["work outside your project folder:", what];
+    default:
+      return [`use “${p.permission}”${what ? ":" : ""}`, what];
+  }
+}
+
+function renderTaskLine(t) {
+  const act = (path, body) => post(path, body).catch((e) => toast(e.message, "err"));
+  const detailsBtn = h(
+    "button",
+    {
+      class: "btn ghost sm",
+      onclick: () => {
+        if (expanded.has(t.id)) expanded.delete(t.id);
+        else expanded.add(t.id);
+        updateTaskCards(S.tasks.get(t.id) || t);
+      },
+    },
+    expanded.has(t.id) ? "Hide details" : "Details",
+  );
+  const rows = [];
+  let lead;
+  if (t.status === "awaiting_confirmation") {
+    lead = [icon("sparkle"), h("span", {}, "Ready to ask your coding helper: ", h("b", {}, t.title))];
+    rows.push(
+      h(
+        "div",
+        { class: "t-actions" },
+        h("button", { class: "btn sm primary", onclick: (e) => ((e.target.disabled = true), act(`/api/tasks/${t.id}/start`)) }, "Go ahead"),
+        h("button", { class: "btn sm", onclick: () => act(`/api/tasks/${t.id}/cancel`) }, "Not now"),
+        h(
+          "button",
+          {
+            class: "btn sm ghost",
+            onclick: () => {
+              expanded.add(t.id);
+              updateTaskCards(t);
+            },
+          },
+          "See what I'll send",
+        ),
+      ),
+    );
+  } else if (t.status === "running" || t.status === "starting") {
+    lead = [h("span", { class: "spinner", "aria-hidden": "true" }), h("span", {}, "Your coding helper is working on ", h("b", {}, t.title), "…")];
+    rows.push(h("div", { class: "t-actions" }, h("button", { class: "btn sm ghost", onclick: () => act(`/api/tasks/${t.id}/cancel`) }, "Stop"), detailsBtn));
+  } else if (t.status === "waiting_input") {
+    lead = [h("span", { class: "dot busy" }), h("span", {}, "Your coding helper needs you for ", h("b", {}, t.title))];
+    for (const p of t.pendingPermissions || []) {
+      const [verb, what] = permWords(p);
+      const reply = (r) => act(`/api/tasks/${t.id}/permission`, { requestId: p.id, reply: r });
+      rows.push(
+        h(
+          "div",
+          { class: "t-perm" },
+          h("div", {}, `It wants to ${verb}`),
+          what ? h("code", { class: "mono", style: { fontSize: "12px", whiteSpace: "pre-wrap" } }, what) : null,
+          h("div", {}, "Is that okay?"),
+          h("div", { class: "t-actions" }, h("button", { class: "btn sm primary", onclick: () => reply("once") }, "Yes, allow"), h("button", { class: "btn sm", onclick: () => reply("always") }, "Always allow this"), h("button", { class: "btn sm danger", onclick: () => reply("reject") }, "No")),
+        ),
+      );
+    }
+    for (const q of t.pendingQuestions || []) rows.push(nativeQuestionBlock(t, q));
+  } else if (t.status === "completed") {
+    lead = [h("span", { class: "ok-mark" }, "✓"), h("span", {}, "Done: ", h("b", {}, t.title))];
+    rows.push(h("div", { class: "t-actions" }, detailsBtn));
+  } else if (t.status === "failed") {
+    lead = [h("span", { class: "err-mark" }, "✗"), h("span", {}, "Couldn't finish ", h("b", {}, t.title))];
+    rows.push(h("div", { class: "t-actions" }, h("button", { class: "btn sm", onclick: () => act(`/api/tasks/${t.id}/start`) }, "Try again"), detailsBtn));
+  } else {
+    lead = [h("span", {}, "Stopped: ", h("b", {}, t.title))];
+    rows.push(h("div", { class: "t-actions" }, detailsBtn));
+  }
+  return h(
+    "div",
+    { class: `task-line ${t.status}`, "data-task-id": t.id, "data-line": "1" },
+    h("div", { class: "tl-head" }, lead),
+    rows,
+    expanded.has(t.id) ? renderTaskCard(t, {}) : null,
+  );
+}
+
+function renderWidget(w) {
+  const card = (title, ...body) => h("div", { class: "widget" }, h("div", { class: "w-head" }, title), h("div", { class: "w-body" }, body));
+  if (!w) return null;
+  if (w.type === "task") {
+    const t = S.tasks.get(w.taskId);
+    return h("div", { class: "widget plain" }, t ? renderTaskCard(t, {}) : taskCardFor(w.taskId, true));
+  }
+  if (w.type === "changes") {
+    const t = S.tasks.get(w.taskId);
+    const files = t?.result?.files || [];
+    return card(
+      `What changed${t ? `: ${t.title}` : ""}`,
+      files.length
+        ? h("div", { class: "t-files" }, files.map((f) => h("div", {}, `${f.status === "added" ? "New" : f.status === "deleted" ? "Removed" : "Changed"}  ${f.file} `, h("span", { class: "add" }, `+${f.additions}`), " ", h("span", { class: "del" }, `-${f.deletions}`))))
+        : h("div", { class: "empty-note" }, t?.status === "running" ? "Still working; nothing to show yet." : "No files were changed."),
+    );
+  }
+  if (w.type === "tasks") {
+    const list = (w.taskIds || []).map((id) => S.tasks.get(id)).filter(Boolean);
+    return card("Recent jobs", list.length ? list.map((t) => renderTaskLine(t)) : h("div", { class: "empty-note" }, "No jobs yet."));
+  }
+  if (w.type === "memories") {
+    return card("What I remember about you", w.items?.length ? h("ul", { class: "w-list" }, w.items.map((m) => h("li", {}, m.text))) : h("div", { class: "empty-note" }, "Nothing yet."), h("button", { class: "btn sm ghost", onclick: () => showSettings("memory") }, "Manage memories"));
+  }
+  if (w.type === "status") {
+    return card(
+      "Coding helper",
+      h("div", { class: "row-flex" }, h("span", { class: `dot ${w.connected ? "ok" : "bad"}` }), h("b", {}, w.connected ? "Ready" : "Not running")),
+      !w.connected ? h("button", { class: "btn sm primary", onclick: () => post("/api/opencode/start").then(() => (toast("Started", "ok"), refreshOcStatus())).catch((e) => toast(e.message, "err", 7000)) }, "Start it") : null,
+    );
+  }
+  return card("Note", h("div", {}, w.text || ""));
 }
 
 const STATUS_LABEL = {
@@ -962,13 +1168,15 @@ function nativeQuestionBlock(t, q) {
 
 function updateTaskCards(task) {
   document.querySelectorAll(`[data-task-id="${task.id}"]`).forEach((el) => {
+    if (el.parentElement?.closest(`[data-task-id="${task.id}"]`)) return; // nested inside a line we re-render anyway
     if (el.contains(document.activeElement) && el.querySelector("textarea, input") && task.status === "awaiting_confirmation") return;
-    el.replaceWith(renderTaskCard(task, { compact: el.dataset.compact === "1", inPanel: el.dataset.panel === "1" }));
+    el.replaceWith(el.dataset.line === "1" ? renderTaskLine(task) : renderTaskCard(task, { compact: el.dataset.compact === "1", inPanel: el.dataset.panel === "1" }));
   });
+  window.dispatchEvent(new CustomEvent("openchat:task", { detail: task }));
 }
 
 // ---------------------------------------------------------------- composer
-let composerInput, composerEl, composerBar, attachEl, questionsEl, fileInput, slashEl;
+let composerInput, composerEl, composerBar, attachEl, questionsEl, fileInput, slashEl, disclaimerEl;
 const SLASH = [
   ["/opencode", "Send the text straight to OpenCode as a task (no rewriting)"],
   ["/delegate", "Ask OpenChat to write a detailed prompt and send it to OpenCode"],
@@ -1013,7 +1221,7 @@ function buildComposer() {
       attachEl,
       h("div", { class: "composer-rel" }, slashEl, composerEl),
       fileInput,
-      h("div", { class: "disclaimer" }, "OpenChat can make mistakes. OpenCode edits files on your machine: review what it does."),
+      (disclaimerEl = h("div", { class: "disclaimer" })),
     ),
   );
   renderComposerBar();
@@ -1025,8 +1233,10 @@ function renderComposerBar() {
   sendBtn = h("button", { class: "send-btn", "aria-label": "Send", onclick: () => (S.sending ? stopGenerating() : onSubmit()) });
   fill(composerBar, 
     h("button", { class: "icon-btn", title: "Attach files or images", "aria-label": "Attach", onclick: () => fileInput.click() }, icon("paperclip")),
-    SR ? h("button", { class: `icon-btn ${recognition ? "active" : ""}`, title: "Dictate", "aria-label": "Dictate", onclick: toggleDictation }, icon("mic")) : null,
-    h(
+    SR ? h("button", { class: `icon-btn ${recognition ? "active" : ""}`, title: "Type with your voice", "aria-label": "Dictate", onclick: toggleDictation }, icon("mic")) : null,
+    simple()
+      ? null
+      : h(
       "button",
       {
         class: `delegate-toggle ${S.delegate ? "on" : ""}`,
@@ -1042,11 +1252,13 @@ function renderComposerBar() {
       "opencode",
     ),
     h("span", { class: "spacer" }),
-    h("span", { class: "hint" }, S.settings.general.sendOnEnter ? "⏎ send · ⇧⏎ newline" : `${isMac() ? "⌘" : "Ctrl"}⏎ send`),
+    simple() ? null : h("span", { class: "hint" }, S.settings.general.sendOnEnter ? "⏎ send · ⇧⏎ newline" : `${isMac() ? "⌘" : "Ctrl"}⏎ send`),
+    h("button", { class: "icon-btn talk-mini", title: "Talk live", "aria-label": "Start live voice chat", onclick: openVoice }, icon("waves")),
     sendBtn,
   );
   composerEl.classList.toggle("delegate", S.delegate);
-  composerInput.placeholder = S.delegate ? "Describe what OpenCode should do. OpenChat will write the detailed prompt…" : "Message OpenChat…  (/ for commands)";
+  composerInput.placeholder = S.delegate ? "Describe what OpenCode should do. OpenChat will write the detailed prompt…" : simple() ? "Ask me anything…" : "Message OpenChat…  (/ for commands)";
+  disclaimerEl.textContent = simple() ? "OpenChat can make mistakes. Check important things." : "OpenChat can make mistakes. OpenCode edits files on your machine: review what it does.";
   updateSendButton();
 }
 
@@ -1292,14 +1504,15 @@ function renderPanel() {
   panelBodyEl = h("div", { class: "panel-body" });
   const tab = (id, label, count) => h("button", { class: `tab ${S.panelTab === id ? "active" : ""}`, onclick: () => ((S.panelTab = id), (S.panelSession = null), renderPanel()) }, label, count ? h("span", { class: "count" }, count) : null);
   fill(panel, 
-    h("div", { class: "panel-head" }, icon("terminal"), h("span", { class: "name" }, "opencode"), h("span", { class: "spacer" }), h("button", { class: "icon-btn", "aria-label": "Close panel", onclick: () => togglePanel(false) }, icon("x"))),
+    h("div", { class: "panel-head" }, icon("terminal"), h("span", { class: "name" }, simple() ? "coding helper" : "opencode"), h("span", { class: "spacer" }), h("button", { class: "icon-btn", "aria-label": "Close panel", onclick: () => togglePanel(false) }, icon("x"))),
     panelStatusEl,
-    h("div", { class: "tabs" }, tab("tasks", "tasks", activeCount), tab("sessions", "sessions"), tab("new", "+ new task")),
+    h("div", { class: "tabs" }, tab("tasks", simple() ? "jobs" : "tasks", activeCount), simple() && !S.settings.general.showAdvanced ? null : tab("sessions", "sessions"), tab("new", simple() ? "+ new job" : "+ new task")),
     panelBodyEl,
   );
   renderPanelStatus();
   if (S.panelTab === "tasks") {
-    fill(panelBodyEl, ...(tasks.length ? tasks.slice(0, 60).map((t) => renderTaskCard(t, { compact: true, inPanel: true })) : [h("div", { class: "empty-note" }, "No tasks yet. Ask OpenChat to send work to OpenCode, or use “+ new task”.")]));
+    const empty = simple() ? "Nothing yet. Ask me to build or fix something and your coding helper will show up here." : "No tasks yet. Ask OpenChat to send work to OpenCode, or use “+ new task”.";
+    fill(panelBodyEl, ...(tasks.length ? tasks.slice(0, 60).map((t) => (simple() ? renderTaskLine(t) : renderTaskCard(t, { compact: true, inPanel: true }))) : [h("div", { class: "empty-note" }, empty)]));
   } else if (S.panelTab === "sessions") renderSessions();
   else renderNewTask();
 }
@@ -1533,11 +1746,33 @@ function onServerEvent({ type, data }) {
       renderSideFooter();
       loadModels();
       break;
+    case "update.applied":
+      if (data.restarting) {
+        toast("OpenChat was updated. Reloading in a moment…", "ok", 8000);
+        waitForRestart();
+      }
+      break;
+    case "update.status":
+      if (data.behind > 0 && !S.settings.updates.auto && !S.updateNotified) {
+        S.updateNotified = true;
+        toast("A new version of OpenChat is ready. Open Settings → Updates to install it.", "", 8000);
+      }
+      break;
     case "opencode.stream":
     case "opencode.event":
       if (type === "opencode.stream") refreshOcStatus();
       if (S.panelOpen && S.panelTab === "sessions" && !S.panelSession && data.type?.startsWith?.("session.")) renderSessions();
       break;
+  }
+}
+
+async function waitForRestart() {
+  await new Promise((r) => setTimeout(r, 1500));
+  for (let i = 0; i < 60; i++) {
+    try {
+      if ((await fetch("/api/health", { cache: "no-store" })).ok) return location.reload();
+    } catch {}
+    await new Promise((r) => setTimeout(r, 1000));
   }
 }
 
@@ -1554,10 +1789,12 @@ async function refreshCurrent() {
 
 function onTaskTransition(t, before) {
   const d = S.settings.delegation;
-  if (t.status === "waiting_input") notify("OpenCode needs your input", t.title);
+  if (t.status === "waiting_input") notify(simple() ? "Your coding helper needs you" : "OpenCode needs your input", t.title);
   if (["completed", "failed"].includes(t.status) && d.notifyOnComplete) {
-    toast(`OpenCode ${t.status === "completed" ? "finished" : "failed"}: ${t.title}`, t.status === "completed" ? "ok" : "err", 5000);
-    notify(`OpenCode ${t.status === "completed" ? "finished" : "failed"}`, t.title);
+    const who = simple() ? "Your coding helper" : "OpenCode";
+    const verb = t.status === "completed" ? "finished" : simple() ? "couldn't finish" : "failed";
+    toast(`${who} ${verb}: ${t.title}`, t.status === "completed" ? "ok" : "err", 5000);
+    notify(`${who} ${verb}`, t.title);
   }
 }
 

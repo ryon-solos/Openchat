@@ -87,6 +87,10 @@ export async function startMockOpenCode() {
       }
       if (p === "/session" && req.method === "GET") return json(res, 200, [...state.sessions.values()].filter((s) => s.directory === directory));
       if (p === "/session/status") return json(res, 200, {});
+      if ((m = /^\/session\/([^/]+)$/.exec(p)) && req.method === "DELETE") {
+        state.sessions.delete(m[1]);
+        return json(res, 200, true);
+      }
       if ((m = /^\/session\/([^/]+)$/.exec(p))) {
         const s = state.sessions.get(m[1]);
         return s ? json(res, 200, s) : json(res, 404, { name: "NotFoundError", data: { message: "no session" } });

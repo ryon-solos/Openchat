@@ -2,9 +2,12 @@
 // key), streams tokens, executes action blocks, and stitches OpenCode task
 // results back into the conversation.
 import { newId } from "./store.js";
-import { buildSystemPrompt, extractActions, truncate, transcript } from "./prompt.js";
+import { buildSystemPrompt, buildLivePrompt, extractActions, truncate, transcript } from "./prompt.js";
 import { streamApi } from "./providers/index.js";
 import { chatViaOpenCode } from "./providers/opencode.js";
+
+const DENY_ALL = [{ permission: "*", pattern: "*", action: "deny" }];
+const SUMMARY_DELAY = Number(process.env.OPENCHAT_SUMMARY_DELAY_MS ?? 15000);
 
 const MAX_FETCH_ROUNDS = 3;
 const MAX_CONTEXT_MESSAGES = 120;
@@ -15,6 +18,7 @@ export class ChatService {
     this.temp = new Map(); // temporary chats live only in memory
     this.active = new Map(); // conversationId -> AbortController
     this.locks = new Map(); // conversationId -> promise chain
+    this.summaryTimers = new Map();
     tasks.onFinished((task) => this.onTaskFinished(task));
   }
 
@@ -68,6 +72,21 @@ export class ChatService {
     return !!ctrl;
   }
 
+  newMessageId() {
+    return newId("msg");
+  }
+
+  // Locked read-modify-write of a conversation (used by live voice sessions).
+  update(id, fn) {
+    return this.#withLock(id, async () => {
+      const conv = await this.getConv(id);
+      if (!conv) throw Object.assign(new Error("conversation not found"), { status: 404 });
+      await fn(conv);
+      await this.saveConv(conv);
+      return conv;
+    });
+  }
+
   // ---------- context ----------
   // Expands the stored conversation into the message list a model sees.
   // Assistant replies that fetched data from OpenCode carry a `trace`; it is
@@ -107,24 +126,118 @@ export class ChatService {
     return out.slice(-MAX_CONTEXT_MESSAGES);
   }
 
-  async systemPrompt(conv) {
+  async #promptContext(excludeId, personalize = true) {
     const settings = this.getSettings();
-    const personalize = conv.personalize !== false;
     const [memories, recent] = await Promise.all([
       personalize && settings.memory.enabled ? this.memory.list() : [],
       personalize && settings.memory.referenceChatHistory ? this.store.listConversations() : [],
     ]);
     const oc = this.registry.opencode;
     const health = oc.lastHealth.checkedAt > Date.now() - 15000 ? oc.lastHealth : await oc.status();
-    return buildSystemPrompt({
+    return {
       settings,
       memories,
-      recentChats: recent.filter((c) => c.id !== conv.id && !c.archived).slice(0, settings.memory.historyDepth),
+      recentChats: recent.filter((c) => c.id !== excludeId && !c.archived && c.messageCount > 0).slice(0, settings.memory.historyDepth),
       opencode: { ...health, baseUrl: settings.agents.opencode.baseUrl, directory: settings.agents.opencode.directory },
       tasks: this.tasks.list({ limit: 8 }),
-      temporary: conv.temporary,
-      personalize,
+    };
+  }
+
+  async systemPrompt(conv) {
+    const personalize = conv.personalize !== false;
+    const ctx = await this.#promptContext(conv.id, personalize);
+    return buildSystemPrompt({ ...ctx, temporary: conv.temporary, personalize });
+  }
+
+  async livePrompt() {
+    return buildLivePrompt(await this.#promptContext(null, true));
+  }
+
+  // Cards the assistant shows in the chat when the user asks to see something.
+  async resolveWidget({ widget, task_id }) {
+    const type = ["task", "job", "changes", "tasks", "jobs", "memories", "status"].includes(widget) ? widget : "status";
+    if (type === "task" || type === "job" || type === "changes") {
+      const task = (task_id && this.tasks.tasks.get(task_id)) || this.tasks.list({ limit: 1 })[0];
+      if (!task) return { type: "note", text: "There are no coding-helper jobs yet." };
+      return { type: type === "changes" ? "changes" : "task", taskId: task.id };
+    }
+    if (type === "tasks" || type === "jobs") return { type: "tasks", taskIds: this.tasks.list({ limit: 8 }).map((t) => t.id) };
+    if (type === "memories") return { type: "memories", items: (await this.memory.list()).map((m) => ({ id: m.id, text: m.text })) };
+    const st = await this.registry.opencode.status();
+    return { type: "status", connected: st.connected, version: st.version, error: st.connected ? null : st.error };
+  }
+
+  // ---------- memory sync: short summaries of each chat ----------
+  // Every chat gets a 2-3 sentence summary once it has a few messages. The
+  // summaries are included (with titles) in every other chat's prompt and in
+  // live voice sessions, so what you discussed in one place is known elsewhere.
+  scheduleSummary(id) {
+    clearTimeout(this.summaryTimers.get(id));
+    const t = setTimeout(() => {
+      this.summaryTimers.delete(id);
+      this.#summarize(id).catch(() => {});
+    }, SUMMARY_DELAY);
+    t.unref?.();
+    this.summaryTimers.set(id, t);
+  }
+
+  async #summarize(id) {
+    const settings = this.getSettings();
+    if (!settings.memory.referenceChatHistory) return;
+    const conv = await this.getConv(id);
+    if (!conv || conv.temporary) return;
+    const visible = conv.messages.filter((m) => m.content);
+    if (visible.filter((m) => m.role === "user").length < 1 || visible.length < 2) return;
+    if ((conv.summaryCount || 0) >= visible.length) return;
+    const text = await this.utilityComplete({
+      system: "You write brief memory notes about conversations. Reply with 2 or 3 plain sentences: what the user wanted, what was decided or done, and anything left open. Mention the user's preferences if they stated any. No preamble.",
+      prompt: truncate(transcript(visible.slice(-40)), 12000),
     });
+    if (!text?.trim()) return;
+    await this.update(id, (c) => {
+      c.summary = truncate(text.trim(), 600);
+      c.summaryCount = visible.length;
+    });
+  }
+
+  // One-off background completion with whatever model the user has.
+  async utilityComplete({ system, prompt }) {
+    const settings = this.getSettings();
+    let resolved = null;
+    try {
+      resolved = await this.catalog.resolve(settings.model.selected);
+    } catch {}
+    if (resolved?.kind === "opencode") {
+      const oc = this.registry.opencode;
+      const directory = settings.agents.opencode.chatDirectory;
+      const session = await oc.createSession({ directory, title: "OpenChat · background", permission: DENY_ALL, metadata: { openchat: { kind: "utility" } } });
+      try {
+        const res = await oc.prompt(session.id, { parts: [{ type: "text", text: prompt }], model: { providerID: resolved.providerID, modelID: resolved.modelID }, system, tools: { "*": false } }, { directory, timeout: 120000 });
+        return (res?.parts || []).filter((p) => p.type === "text" && !p.synthetic).map((p) => p.text).join("\n");
+      } finally {
+        oc.deleteSession(session.id, directory).catch(() => {});
+      }
+    }
+    if (resolved?.kind === "api") {
+      let out = "";
+      for await (const ev of streamApi({ connection: resolved.connection, model: resolved.model, system, messages: [{ role: "user", content: prompt }], maxTokens: 800, showReasoning: false, signal: AbortSignal.timeout(60000) })) {
+        if (ev.type === "text") out += ev.text;
+      }
+      return out;
+    }
+    if (settings.live.apiKey) {
+      const base = process.env.OPENCHAT_GEMINI_REST || "https://generativelanguage.googleapis.com/v1beta";
+      const res = await fetch(`${base}/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(settings.live.apiKey)}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents: [{ role: "user", parts: [{ text: prompt }] }] }),
+        signal: AbortSignal.timeout(60000),
+      });
+      if (!res.ok) return "";
+      const data = await res.json();
+      return (data.candidates?.[0]?.content?.parts || []).map((p) => p.text || "").join("");
+    }
+    return "";
   }
 
   // ---------- sending ----------
@@ -240,6 +353,7 @@ export class ChatService {
     conv.messages.push(assistantMsg);
     await this.saveConv(conv);
     if (conv.title === "New chat" && settings.model.autoTitle && !assistantMsg.error) this.#autoTitle(conv, resolved).catch(() => {});
+    if (!conv.temporary && !assistantMsg.error) this.scheduleSummary(conv.id);
   }
 
   async #callModel({ conv, resolved, system, history, latest, roundId, signal, onEvent }) {
@@ -309,6 +423,9 @@ export class ChatService {
           const m = await this.memory.add(action.text, "model");
           events.push({ type: "memory_saved", id: m.id, text: m.text });
         }
+      } else if (action.type === "show_widget") {
+        (msg.widgets ||= []).push(await this.resolveWidget(action));
+        out.send({ type: "widgets", widgets: msg.widgets });
       } else if (action.type === "forget_memory") {
         const ok = await this.memory.remove(action.id);
         events.push({ type: ok ? "memory_forgotten" : "action_error", text: ok ? action.id : `No memory ${action.id}` });
@@ -371,6 +488,9 @@ export class ChatService {
     if (!conv) return;
     await this.#withLock(conv.id, async () => {
       const fresh = (await this.getConv(conv.id)) || conv;
+      // Voice chats: the assistant says the result out loud and the job line shows
+      // "Done"; an extra report message would land in the middle of the call.
+      if (fresh.source === "live") return;
       const files = task.result?.files?.length ? `\nFiles changed: ${task.result.files.map((f) => `${f.file} (+${f.additions}/-${f.deletions})`).join(", ")}` : "";
       const msg = {
         id: newId("msg"),
@@ -382,7 +502,7 @@ export class ChatService {
       };
       fresh.messages.push(msg);
       await this.saveConv(fresh);
-      if (!this.getSettings().delegation.autoSummarize) return;
+      if (!this.getSettings().delegation.autoSummarize || fresh.source === "live") return;
       const assistantMsg = { id: newId("msg"), role: "assistant", content: "", createdAt: Date.now(), auto: true };
       const out = {
         send: (evt) => this.bus.publish("chat.stream", { conversationId: fresh.id, messageId: assistantMsg.id, ...evt }),
